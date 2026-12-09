@@ -1,0 +1,19 @@
+{
+  "hosting": {
+    "site": "a7-music-app-dz",
+    "public": "dist/app/browser",
+    "cleanUrls": true,
+    "trailingSlash": false,
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

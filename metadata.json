@@ -1,0 +1,6 @@
+{
+  "name": "A7 Music",
+  "description": "Official website and legal portal for A7 Music — the iPhone music player crafted with iOS Liquid Glass, personal library tools, offline playback, and optional read-only YouTube sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

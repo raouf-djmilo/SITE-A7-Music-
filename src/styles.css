@@ -1,0 +1,546 @@
+@import url('https://fonts.googleapis.com/icon?family=Material+Icons');
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Plus Jakarta Sans", "Segoe UI", sans-serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Plus Jakarta Sans", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+
+  /* Canvas & Text */
+  --canvas-bg: #f5f5f7;
+  --player-canvas-bg: #ffffff;
+  --player-sidebar-bg: #fbfbfd;
+  --text-primary: #1d1d1f;
+  --text-secondary: #515154;
+  --text-tertiary: #6e6e73;
+
+  /* Apple Accents */
+  --accent-rose: #FA243C;
+  --accent-rose-soft: rgba(250, 36, 60, 0.12);
+  --accent-blue: #0071E3;
+  --accent-blue-soft: rgba(0, 113, 227, 0.12);
+
+  /* Lightweight Frosted Surfaces (Overview / Legal Portal) */
+  --glass-bg: rgba(255, 255, 255, 0.78);
+  --glass-bg-elevated: rgba(255, 255, 255, 0.86);
+  --glass-bg-subtle: rgba(255, 255, 255, 0.56);
+  --glass-border: rgba(255, 255, 255, 0.88);
+  --glass-hairline: rgba(29, 29, 31, 0.08);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(0, 0, 0, 0.04);
+  --glass-shadow: 0 10px 30px -12px rgba(15, 23, 42, 0.09), 0 2px 8px -2px rgba(15, 23, 42, 0.04);
+  --glass-shadow-hover: 0 18px 42px -12px rgba(15, 23, 42, 0.13), 0 4px 14px -4px rgba(15, 23, 42, 0.06);
+  --glass-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.65) 0%, rgba(255, 255, 255, 0.14) 40%, rgba(255, 255, 255, 0) 65%);
+
+  /* Authentic Apple iOS 26 Liquid Glass Capsule (Floating Bottom Mini Player) */
+  --apple-liquid-bg: rgba(252, 252, 254, 0.46);
+  --apple-liquid-border: rgba(255, 255, 255, 0.78);
+  --apple-liquid-rim: inset 0 1.5px 1px rgba(255, 255, 255, 0.94),
+                      inset 0 -1px 1.5px rgba(0, 0, 0, 0.05),
+                      inset 1px 0 1px rgba(255, 255, 255, 0.55);
+  --apple-liquid-shadow: 0 20px 48px -10px rgba(0, 0, 0, 0.19),
+                         0 4px 14px -2px rgba(0, 0, 0, 0.08),
+                         0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --apple-drawer-bg: rgba(255, 255, 255, 0.72);
+
+  /* Cover-Reactive Ambient Aurora Defaults */
+  --aurora-1: rgba(250, 36, 60, 0.18);
+  --aurora-2: rgba(0, 113, 227, 0.16);
+  --aurora-3: rgba(255, 118, 146, 0.14);
+}
+
+.dark {
+  --canvas-bg: #050507;
+  --player-canvas-bg: #0b0b0d;
+  --player-sidebar-bg: #121215;
+  --text-primary: #f5f5f7;
+  --text-secondary: #b4b4bd;
+  --text-tertiary: #86868b;
+
+  /* Apple Accents (Dark) */
+  --accent-rose: #FF375F;
+  --accent-rose-soft: rgba(255, 55, 95, 0.18);
+  --accent-blue: #2997FF;
+  --accent-blue-soft: rgba(41, 151, 255, 0.18);
+
+  /* Lightweight Frosted Surfaces (Dark) */
+  --glass-bg: rgba(26, 26, 30, 0.72);
+  --glass-bg-elevated: rgba(34, 34, 40, 0.82);
+  --glass-bg-subtle: rgba(24, 24, 28, 0.58);
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --glass-hairline: rgba(255, 255, 255, 0.1);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+  --glass-shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.6), 0 3px 10px -2px rgba(0, 0, 0, 0.4);
+  --glass-shadow-hover: 0 22px 48px -12px rgba(0, 0, 0, 0.72), 0 6px 16px -4px rgba(0, 0, 0, 0.5);
+  --glass-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.02) 40%, rgba(255, 255, 255, 0) 65%);
+
+  /* Authentic Apple iOS 26 Liquid Glass Capsule (Dark) */
+  --apple-liquid-bg: rgba(24, 24, 30, 0.42);
+  --apple-liquid-border: rgba(255, 255, 255, 0.22);
+  --apple-liquid-rim: inset 0 1.5px 1px rgba(255, 255, 255, 0.32),
+                      inset 0 -1px 1px rgba(0, 0, 0, 0.42),
+                      inset 1px 0 1px rgba(255, 255, 255, 0.14);
+  --apple-liquid-shadow: 0 22px 54px -8px rgba(0, 0, 0, 0.68),
+                         0 4px 16px -2px rgba(0, 0, 0, 0.46),
+                         0 0 0 0.5px rgba(255, 255, 255, 0.12);
+  --apple-drawer-bg: rgba(22, 22, 26, 0.72);
+
+  --aurora-1: rgba(255, 55, 95, 0.2);
+  --aurora-2: rgba(41, 151, 255, 0.18);
+  --aurora-3: rgba(168, 85, 247, 0.13);
+}
+
+/* Cover-Reactive Aurora Themes */
+:root[data-aurora="ocean"] {
+  --aurora-1: rgba(0, 113, 227, 0.2);
+  --aurora-2: rgba(14, 165, 233, 0.18);
+  --aurora-3: rgba(99, 102, 241, 0.14);
+}
+.dark[data-aurora="ocean"] {
+  --aurora-1: rgba(41, 151, 255, 0.22);
+  --aurora-2: rgba(56, 189, 248, 0.18);
+  --aurora-3: rgba(129, 140, 248, 0.16);
+}
+
+:root[data-aurora="amber"] {
+  --aurora-1: rgba(249, 115, 22, 0.18);
+  --aurora-2: rgba(250, 36, 60, 0.16);
+  --aurora-3: rgba(245, 158, 11, 0.14);
+}
+.dark[data-aurora="amber"] {
+  --aurora-1: rgba(251, 146, 60, 0.2);
+  --aurora-2: rgba(255, 55, 95, 0.2);
+  --aurora-3: rgba(251, 191, 36, 0.14);
+}
+
+:root[data-aurora="emerald"] {
+  --aurora-1: rgba(16, 185, 129, 0.18);
+  --aurora-2: rgba(0, 113, 227, 0.16);
+  --aurora-3: rgba(20, 184, 166, 0.14);
+}
+.dark[data-aurora="emerald"] {
+  --aurora-1: rgba(52, 211, 153, 0.18);
+  --aurora-2: rgba(41, 151, 255, 0.2);
+  --aurora-3: rgba(45, 212, 191, 0.14);
+}
+
+html, body {
+  background-color: var(--canvas-bg);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  min-height: 100%;
+  transition: background-color 220ms cubic-bezier(0.16, 1, 0.3, 1), color 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+h1, h2, h3, .font-display {
+  font-family: var(--font-display);
+}
+
+code, .font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Optimized Frosted Glass Cards (GPU-friendly blur radius for 60–120fps scrolling) */
+.liquid-glass {
+  position: relative;
+  background: var(--glass-bg);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim), var(--glass-shadow);
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1),
+              background-color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.liquid-glass::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--glass-sheen);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.liquid-glass > * {
+  position: relative;
+  z-index: 1;
+}
+
+.liquid-glass-interactive:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--glass-rim), var(--glass-shadow-hover);
+}
+
+.liquid-glass-pill {
+  position: relative;
+  background: var(--glass-bg-elevated);
+  backdrop-filter: blur(24px) saturate(190%);
+  -webkit-backdrop-filter: blur(24px) saturate(190%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim), 0 8px 26px -8px rgba(15, 23, 42, 0.13);
+}
+
+.dark .liquid-glass-pill {
+  box-shadow: var(--glass-rim), 0 12px 32px -8px rgba(0, 0, 0, 0.7);
+}
+
+/* Zero-blur inner subtle surfaces (prevents nested GPU blur bottlenecks) */
+.liquid-glass-subtle {
+  position: relative;
+  background: var(--glass-bg-subtle);
+  border: 1px solid var(--glass-hairline);
+  box-shadow: var(--glass-rim);
+}
+
+/* ─── TRUE APPLE iOS 26 LIQUID GLASS FLOATING BOTTOM MINI-PLAYER ─── */
+.apple-liquid-bar {
+  position: relative;
+  background: var(--apple-liquid-bg);
+  backdrop-filter: blur(42px) saturate(235%) contrast(1.04) brightness(1.03);
+  -webkit-backdrop-filter: blur(42px) saturate(235%) contrast(1.04) brightness(1.03);
+  border: 1px solid var(--apple-liquid-border);
+  box-shadow: var(--apple-liquid-rim), var(--apple-liquid-shadow);
+  will-change: transform;
+  transform: translateZ(0);
+  transition: background-color 280ms cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 280ms cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Pure optical glass mode when floating over Artist / Album dark atmospheric canvas:
+   lets underlying bright play buttons, artwork, and colored backgrounds refract through! */
+.apple-liquid-bar.apple-liquid-bar-atmospheric {
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(46px) saturate(240%) brightness(1.12);
+  -webkit-backdrop-filter: blur(46px) saturate(240%) brightness(1.12);
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.42),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.22),
+    inset 1px 0 1px rgba(255, 255, 255, 0.2),
+    0 20px 52px -10px rgba(0, 0, 0, 0.5),
+    0 4px 16px -2px rgba(0, 0, 0, 0.28);
+}
+
+.dark .apple-liquid-bar.apple-liquid-bar-atmospheric {
+  background: rgba(16, 18, 26, 0.34);
+  backdrop-filter: blur(46px) saturate(235%) brightness(1.06);
+  -webkit-backdrop-filter: blur(46px) saturate(235%) brightness(1.06);
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.32),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.42),
+    inset 1px 0 1px rgba(255, 255, 255, 0.14),
+    0 24px 56px -10px rgba(0, 0, 0, 0.66),
+    0 4px 16px -2px rgba(0, 0, 0, 0.42);
+}
+
+.apple-liquid-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.48) 0%,
+    rgba(255, 255, 255, 0.1) 38%,
+    rgba(255, 255, 255, 0) 62%,
+    rgba(255, 255, 255, 0.18) 100%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .apple-liquid-bar::before,
+.apple-liquid-bar.apple-liquid-bar-atmospheric::before {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.22) 0%,
+    rgba(255, 255, 255, 0.04) 40%,
+    rgba(255, 255, 255, 0) 62%,
+    rgba(255, 255, 255, 0.08) 100%
+  );
+}
+
+.apple-liquid-bar > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Glossy Frosted Apple Liquid Glass Up Next Panel */
+.apple-glass-drawer {
+  position: relative;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(248, 248, 252, 0.72) 55%,
+    rgba(242, 242, 248, 0.82) 100%
+  );
+  backdrop-filter: blur(42px) saturate(210%) contrast(1.02);
+  -webkit-backdrop-filter: blur(42px) saturate(210%) contrast(1.02);
+  border-left: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.9),
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    -14px 0 38px -18px rgba(15, 23, 42, 0.16);
+}
+
+.dark .apple-glass-drawer {
+  background: linear-gradient(
+    180deg,
+    rgba(30, 30, 36, 0.82) 0%,
+    rgba(22, 22, 27, 0.74) 55%,
+    rgba(18, 18, 22, 0.84) 100%
+  );
+  border-left: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    -18px 0 44px -16px rgba(0, 0, 0, 0.65);
+}
+
+/* Inline Expanding Apple Volume Capsule Inside Floating Player Bar */
+.apple-volume-capsule {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(32px) saturate(220%);
+  -webkit-backdrop-filter: blur(32px) saturate(220%);
+  border: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 8px 24px -6px rgba(0, 0, 0, 0.18),
+    0 0 0 0.5px rgba(0, 0, 0, 0.06);
+}
+
+.dark .apple-volume-capsule {
+  background: rgba(38, 38, 46, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 10px 28px -6px rgba(0, 0, 0, 0.65);
+}
+
+/* Apple Up Next Row Hover Pill */
+.apple-upnext-row {
+  transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.apple-upnext-row:hover {
+  background: rgba(0, 0, 0, 0.055);
+}
+.dark .apple-upnext-row:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+/* Smooth Apple Music Full-Screen Now Playing Living Background Motion (Compositor-Only GPU) */
+@keyframes fluidMeshA {
+  0% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(8%, 6%, 0) scale(1.14) rotate(14deg);
+  }
+  100% {
+    transform: translate3d(-6%, -4%, 0) scale(1) rotate(0deg);
+  }
+}
+
+@keyframes fluidMeshB {
+  0% {
+    transform: translate3d(6%, 5%, 0) scale(1.06) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(-9%, -5%, 0) scale(0.94) rotate(-16deg);
+  }
+  100% {
+    transform: translate3d(6%, 5%, 0) scale(1.06) rotate(0deg);
+  }
+}
+
+@keyframes fluidMeshC {
+  0% {
+    transform: translate3d(0%, 4%, 0) scale(0.96);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(-4%, -6%, 0) scale(1.12);
+    opacity: 0.78;
+  }
+  100% {
+    transform: translate3d(0%, 4%, 0) scale(0.96);
+    opacity: 0.55;
+  }
+}
+
+.fluid-mesh-a {
+  will-change: transform;
+  animation: fluidMeshA 22s ease-in-out infinite;
+}
+
+.fluid-mesh-b {
+  will-change: transform;
+  animation: fluidMeshB 26s ease-in-out infinite;
+}
+
+.fluid-mesh-c {
+  will-change: transform, opacity;
+  animation: fluidMeshC 18s ease-in-out infinite;
+}
+
+/* Tactile Apple Press Feedback */
+.apple-press {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+              background-color 160ms ease,
+              opacity 160ms ease;
+}
+
+.apple-press:active {
+  transform: scale(0.95);
+}
+
+/* Glossy Apple CTA Pills */
+.btn-glass-primary {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, #ff3b5c 0%, #FA243C 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 8px 20px -6px rgba(250, 36, 60, 0.42);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1), filter 180ms ease;
+}
+
+.btn-glass-primary:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 12px 26px -6px rgba(250, 36, 60, 0.5);
+  filter: brightness(1.04);
+}
+
+.btn-glass-primary:active {
+  transform: translateY(0) scale(0.98);
+}
+
+.btn-glass-secondary {
+  position: relative;
+  background: var(--glass-bg-elevated);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-rim), 0 4px 14px -6px rgba(15, 23, 42, 0.1);
+  color: var(--text-primary);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms ease;
+}
+
+.btn-glass-secondary:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--glass-rim), 0 10px 22px -6px rgba(15, 23, 42, 0.16);
+}
+
+.btn-glass-secondary:active {
+  transform: translateY(0) scale(0.98);
+}
+
+/* Signature Gradient Headline Accent */
+.text-apple-gradient {
+  background: linear-gradient(125deg, #FA243C 0%, #FF375F 42%, #0071E3 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.dark .text-apple-gradient {
+  background: linear-gradient(125deg, #FF5C77 0%, #FF375F 40%, #40A9FF 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Content-Visibility Optimization for Long Legal Pages */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: 1px 320px;
+}
+
+/* Progressive Artwork Shimmer (Compositor-Only GPU Transform) */
+@keyframes shimmerSweep {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+.a7-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(120, 120, 128, 0.14);
+}
+
+.dark .a7-shimmer {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.a7-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-100%, 0, 0);
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.24) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  will-change: transform;
+  animation: shimmerSweep 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.dark .a7-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.12) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+/* Fast Route Entrance */
+@keyframes pageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.page-enter {
+  animation: pageEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+[id] {
+  scroll-margin-top: 6rem;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter,
+  .fluid-mesh-a,
+  .fluid-mesh-b,
+  .fluid-mesh-c,
+  .a7-shimmer::after {
+    animation: none !important;
+  }
+  .liquid-glass-interactive:hover,
+  .btn-glass-primary:hover,
+  .btn-glass-secondary:hover,
+  .apple-press:active {
+    transform: none !important;
+  }
+}

@@ -1,0 +1,12 @@
+<div class="relative min-h-screen flex flex-col">
+  @if (!isPlayerRoute()) {
+    <app-ambient-aurora />
+    <app-navbar />
+  }
+  <div class="flex-1">
+    <router-outlet />
+  </div>
+  @if (!isPlayerRoute()) {
+    <app-footer />
+  }
+</div>

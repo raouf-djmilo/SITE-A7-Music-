@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en" class="scroll-smooth">
+  <head>
+    <meta charset="utf-8" />
+    <title>A7 Music — Your music. Pure liquid glass.</title>
+    <base href="/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Official website and legal portal for A7 Music — the iPhone music player crafted with iOS Liquid Glass, personal library tools, offline playback, and optional read-only YouTube sync."
+    />
+    <meta property="og:title" content="A7 Music — Your music. Pure liquid glass." />
+    <meta
+      property="og:description"
+      content="Official website and legal portal for A7 Music — personal library organization, offline listening, cover-reactive glossy interface, and optional read-only Google & YouTube sync."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://music.a7guide.click/" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#050507" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href="https://music.a7guide.click/" />
+    <link rel="icon" type="image/png" href="/app-icon.png" />
+    <link rel="apple-touch-icon" href="/app-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('a7music-theme');
+          var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (stored === 'dark' || (!stored && prefersDark)) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="antialiased selection:bg-[#FA243C]/20 selection:text-[#FA243C] dark:selection:bg-[#FF375F]/30 dark:selection:text-[#FF6482]">
+    <app-root></app-root>
+  </body>
+</html>
