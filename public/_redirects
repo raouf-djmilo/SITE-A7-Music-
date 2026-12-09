@@ -1,0 +1,5 @@
+# Clean permanent redirects from legacy /listen and /overview paths directly to root Web Player (/)
+/listen / 301
+/listen/ / 301
+/overview / 301
+/overview/ / 301

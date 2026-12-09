@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "include": [
+    "/api/music/*",
+    "/__/auth/*",
+    "/__/firebase/*"
+  ],
+  "exclude": []
+}

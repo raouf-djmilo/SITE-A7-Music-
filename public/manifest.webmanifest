@@ -1,0 +1,20 @@
+{
+  "name": "A7 Music",
+  "short_name": "A7 Music",
+  "description": "A7 Music Web Player — Liquid Glass listening with background playback, local downloads, and live cloud sync.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#050507",
+  "theme_color": "#FA243C",
+  "orientation": "portrait-primary",
+  "categories": ["music", "entertainment"],
+  "icons": [
+    {
+      "src": "/app-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

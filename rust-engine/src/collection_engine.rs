@@ -380,13 +380,21 @@ pub async fn browse_youtube_playlist(
         collect_playlist_videos(root, &mut tracks);
     }
 
-    // Re-number sequentially 1..N
+    // Re-number sequentially 1..N (leave album empty before enrichment so each song resolves its REAL studio album)
     for (idx, tr) in tracks.iter_mut().enumerate() {
         tr.track_number = Some((idx + 1) as u32);
-        tr.album = Some(title.clone());
+        tr.album = None;
+        tr.album_id = None;
     }
 
     covers.enrich_tracks(&mut tracks, 950).await;
+
+    // Songs inside a playlist that don't belong to any studio album are tagged as playlist tracks (not bogus albums)
+    for tr in &mut tracks {
+        if tr.album.as_deref().unwrap_or("").is_empty() && tr.release_kind.is_none() {
+            tr.release_kind = Some("playlist".to_string());
+        }
+    }
 
     if cover.is_empty() {
         cover = tracks

@@ -1,88 +1,79 @@
-import {DOCUMENT, isPlatformBrowser} from '@angular/common';
+import {isPlatformBrowser} from '@angular/common';
 import {computed, inject, Injectable, PLATFORM_ID, signal} from '@angular/core';
 
+import {CloudAccountService} from './cloud-account';
+import {LocalDownloadEngine} from './download-engine';
 import {MusicEngine} from './music-engine';
-import {RepeatMode, STATIC_FALLBACK_TRACKS, Track, UserPlaylist} from './music-models';
-
-interface YtPlayerInstance {
-  loadVideoById(videoId: string): void;
-  playVideo(): void;
-  pauseVideo(): void;
-  seekTo(seconds: number, allowSeekAhead: boolean): void;
-  setVolume(volume: number): void;
-  mute(): void;
-  unMute(): void;
-  getCurrentTime(): number;
-  getDuration(): number;
-  getPlayerState(): number;
-  destroy(): void;
-}
-
-interface YtNamespace {
-  Player: new (
-    element: HTMLElement | string,
-    options: {
-      height?: string | number;
-      width?: string | number;
-      videoId?: string;
-      playerVars?: Record<string, string | number>;
-      events?: {
-        onReady?: () => void;
-        onStateChange?: (event: {data: number}) => void;
-        onError?: (event: {data: number}) => void;
-      };
-    },
-  ) => YtPlayerInstance;
-  PlayerState: {
-    ENDED: number;
-    PLAYING: number;
-    PAUSED: number;
-    BUFFERING: number;
-  };
-}
-
-declare global {
-  interface Window {
-    YT?: YtNamespace;
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
+import {
+  RepeatMode,
+  StreamResolution,
+  Track,
+  upgradeArtworkToHd,
+  UserPlaylist,
+} from './music-models';
+import {MediaSessionController} from './playback/media-session.controller';
+import {NativeAudioController} from './playback/native-audio.controller';
+import {YoutubeIframeController} from './playback/youtube-iframe.controller';
 
 const STORAGE_LIKED = 'a7music_liked_v1';
 const STORAGE_RECENT = 'a7music_recent_v1';
 const STORAGE_PLAYLISTS = 'a7music_playlists_v1';
 
+/**
+ * Modular A7 Music Playback Orchestrator (v3).
+ *
+ * Delegates hardware/media duties to isolated controllers:
+ * - `NativeAudioController`: Local PC Disk offline files + SoundCloud Direct/HLS + Range-supported YouTube Direct Audio Proxy (`/api/music/audio-proxy`)
+ * - `YoutubeIframeController`: Synced Cinema Video Stage + emergency fallback
+ * - `MediaSessionController`: OS Lock Screen & hardware media controls
+ *
+ * Anti-Skip Guarantee:
+ * - Resolves Local PC Disk -> SoundCloud -> YouTube Direct Audio Proxy in native `<audio>` (zero Error 150!).
+ * - Never auto-skips in a runaway loop on manually selected tracks.
+ */
 @Injectable({providedIn: 'root'})
 export class PlayerEngine {
   private readonly platformId = inject(PLATFORM_ID);
-  private readonly document = inject(DOCUMENT);
   private readonly musicEngine = inject(MusicEngine);
+  private readonly cloud = inject(CloudAccountService);
+  private readonly downloads = inject(LocalDownloadEngine);
+  private readonly nativeAudio = inject(NativeAudioController);
+  private readonly ytController = inject(YoutubeIframeController);
+  private readonly mediaSession = inject(MediaSessionController);
 
-  private ytPlayer: YtPlayerInstance | null = null;
-  private ytReady = false;
-  private ytInitializing = false;
-  private pendingVideoId: string | null = null;
-  private pollTimer: number | null = null;
   private noticeTimer: number | null = null;
   private stallTimer: number | null = null;
-  private hostEl: HTMLElement | null = null;
-  private consecutiveErrors = 0;
-  private attemptedRecoveryIds = new Set<string>();
+  private playSeq = 0;
+  private consecutiveAutoSkips = 0;
+  private userInitiatedPlay = false;
+  private userWantsPlay = false;
+  private activeMirrorQueue: {
+    trackKey: string;
+    triedIds: Set<string>;
+    pending: Track[];
+    attempts: number;
+    fetched: boolean;
+  } | null = null;
 
-  // ─── Playback Signals ─────────────────────────────────────────────
-  readonly queue = signal<Track[]>(STATIC_FALLBACK_TRACKS);
-  readonly currentIndex = signal<number>(0);
+  // ─── Playback Signals (Always starts clean/idle on fresh page load — Apple Music Web behavior) ───
+  readonly queue = signal<Track[]>([]);
+  readonly currentIndex = signal<number>(-1);
   readonly currentTrack = computed<Track | null>(() => {
     const q = this.queue();
     const idx = this.currentIndex();
+    if (idx < 0 || idx >= q.length) return null;
     return q[idx] ?? null;
   });
 
+  readonly hasStartedPlayback = signal(false);
+  readonly activeEngine = signal<'native' | 'youtube'>('native');
+  readonly backgroundReady = signal(false);
+  readonly qualityLabel = signal<string | null>(null);
   readonly isPlaying = signal(false);
   readonly isBuffering = signal(false);
   readonly playbackNotice = signal<string | null>(null);
   readonly currentTime = signal(0);
-  readonly duration = signal(STATIC_FALLBACK_TRACKS[0]?.durationSec ?? 228);
+  readonly duration = signal(0);
   readonly volume = signal(82);
   readonly muted = signal(false);
   readonly shuffle = signal(false);
@@ -93,7 +84,7 @@ export class PlayerEngine {
   readonly stageMode = signal<'music' | 'video'>('music');
   readonly queueOpen = signal(false);
 
-  // ─── Guest Mode Local Library Signals ─────────────────────────────
+  // ─── Library Signals (Guest Local ⇄ Cloud Firestore Live Sync) ───
   readonly likedTracks = signal<Track[]>([]);
   readonly recentlyPlayed = signal<Track[]>([]);
   readonly playlists = signal<UserPlaylist[]>([]);
@@ -115,84 +106,140 @@ export class PlayerEngine {
   constructor() {
     if (isPlatformBrowser(this.platformId)) {
       this.hydrateGuestLibrary();
-    }
-  }
-
-  /**
-   * Registers the DOM mount point without eagerly downloading the YouTube script,
-   * keeping initial /listen page load instant and lightweight.
-   */
-  registerYoutubeHost(el: HTMLElement): void {
-    if (!isPlatformBrowser(this.platformId)) return;
-    if (this.hostEl === el) return;
-    this.hostEl = el;
-    if (this.pendingVideoId) {
-      this.ensureYoutubeInitialized(this.pendingVideoId);
-    }
-  }
-
-  private ensureYoutubeInitialized(videoId: string): void {
-    if (!isPlatformBrowser(this.platformId) || !this.hostEl) return;
-    if (this.ytReady && this.ytPlayer) {
-      this.safeYtCall(() => this.ytPlayer?.loadVideoById(videoId));
-      this.armStallGuard();
-      return;
-    }
-    this.pendingVideoId = videoId;
-    if (this.ytInitializing) return;
-    this.ytInitializing = true;
-
-    void this.loadYoutubeApi().then(() => {
-      this.ytInitializing = false;
-      if (!this.hostEl || !window.YT?.Player) return;
-      if (this.ytPlayer) {
-        this.safeYtCall(() => this.ytPlayer?.destroy());
-        this.ytPlayer = null;
-        this.ytReady = false;
-      }
-
-      const initialVideo = this.pendingVideoId ?? this.currentTrack()?.videoId ?? 'sLfqapBIqME';
-      this.ytPlayer = new window.YT.Player(this.hostEl, {
-        width: '100%',
-        height: '100%',
-        videoId: initialVideo,
-        playerVars: {
-          autoplay: 1,
-          controls: 0,
-          modestbranding: 1,
-          playsinline: 1,
-          rel: 0,
-          iv_load_policy: 3,
-          origin: window.location.origin,
+      this.cloud.registerLibraryHandlers(
+        (snap) => {
+          if (snap.likedSongs !== undefined) this.likedTracks.set(snap.likedSongs);
+          if (snap.playlists !== undefined) this.playlists.set(snap.playlists);
+          if (
+            !this.cloud.isSignedIn() &&
+            snap.likedSongs === undefined &&
+            snap.playlists === undefined
+          ) {
+            this.hydrateGuestLibrary();
+          }
         },
-        events: {
-          onReady: () => {
-            this.ytReady = true;
-            this.safeYtCall(() => this.ytPlayer?.setVolume(this.volume()));
-            if (this.muted()) {
-              this.safeYtCall(() => this.ytPlayer?.mute());
-            }
-            if (this.pendingVideoId) {
-              const vid = this.pendingVideoId;
-              this.pendingVideoId = null;
-              this.safeYtCall(() => this.ytPlayer?.loadVideoById(vid));
-              this.armStallGuard();
-            }
-          },
-          onStateChange: (event) => this.handleYtState(event.data),
-          onError: (event) => this.handleYtError(event?.data ?? 150),
+        () => ({liked: this.likedTracks(), playlists: this.playlists()}),
+      );
+
+      this.ytController.setCallbacks({
+        onPlaying: (dur) => {
+          if (this.activeEngine() !== 'youtube') return;
+          this.consecutiveAutoSkips = 0;
+          this.clearStallGuard();
+          this.isPlaying.set(true);
+          this.isBuffering.set(false);
+          if (dur > 0) this.duration.set(dur);
+          this.mediaSession.setPlaybackState('playing');
+          this.mediaSession.syncPosition(this.currentTime(), this.duration(), true);
         },
+        onPaused: () => {
+          if (this.activeEngine() !== 'youtube') return;
+          this.clearStallGuard();
+          this.isPlaying.set(false);
+          this.isBuffering.set(false);
+          this.mediaSession.setPlaybackState('paused');
+        },
+        onBuffering: () => {
+          if (this.activeEngine() !== 'youtube') return;
+          this.isBuffering.set(true);
+          this.armStallGuard();
+        },
+        onTimeUpdate: (t, d) => {
+          if (this.activeEngine() !== 'youtube' || !this.isPlaying()) return;
+          this.currentTime.set(t);
+          if (d > 0) this.duration.set(d);
+          this.mediaSession.syncPosition(t, this.duration(), false);
+        },
+        onEnded: () => {
+          if (this.activeEngine() !== 'youtube') return;
+          this.clearStallGuard();
+          this.isPlaying.set(false);
+          this.autoAdvanceNext();
+        },
+        onError: (code) => this.handleYtError(code),
       });
-    });
+    }
   }
+
+  // ─── Persistent Root Media Element Registration ───────────────────
+
+  registerRootMediaHost(audioEl: HTMLAudioElement, ytDockEl: HTMLElement): void {
+    this.registerPersistentMediaElements(audioEl, ytDockEl);
+  }
+
+  registerPersistentMediaElements(audioEl: HTMLAudioElement, ytDockEl: HTMLElement): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+
+    this.nativeAudio.attachAudioElement(audioEl, {
+      onPlaying: (dur) => {
+        if (this.activeEngine() !== 'native') return;
+        this.consecutiveAutoSkips = 0;
+        this.clearStallGuard();
+        this.isPlaying.set(true);
+        this.isBuffering.set(false);
+        if (dur > 0) this.duration.set(dur);
+        this.mediaSession.setPlaybackState('playing');
+        this.mediaSession.syncPosition(this.currentTime(), this.duration(), true);
+        this.prefetchNextInQueue();
+      },
+      onPaused: () => {
+        if (this.activeEngine() !== 'native') return;
+        this.clearStallGuard();
+        this.isPlaying.set(false);
+        this.isBuffering.set(false);
+        this.mediaSession.setPlaybackState('paused');
+      },
+      onWaiting: () => {
+        if (this.activeEngine() !== 'native') return;
+        this.isBuffering.set(true);
+        this.armStallGuard();
+      },
+      onTimeUpdate: (t, d) => {
+        if (this.activeEngine() !== 'native') return;
+        this.currentTime.set(t);
+        if (d > 0) this.duration.set(d);
+        this.mediaSession.syncPosition(t, this.duration(), false);
+      },
+      onEnded: () => {
+        if (this.activeEngine() !== 'native') return;
+        this.clearStallGuard();
+        this.isPlaying.set(false);
+        this.autoAdvanceNext();
+      },
+      onError: () => {
+        if (this.activeEngine() !== 'native' || !this.userWantsPlay) return;
+        const track = this.currentTrack();
+        if (track) {
+          this.fallbackToYoutube(track, this.currentTime(), this.playSeq);
+        }
+      },
+    });
+
+    this.ytController.registerRootDock(ytDockEl);
+  }
+
+  registerYoutubeHost(slotEl: HTMLElement): void {
+    this.ytController.attachSlot(slotEl);
+  }
+
+  detachYoutubeHost(slotEl: HTMLElement): void {
+    this.ytController.detachSlot(slotEl);
+  }
+
+  // ─── Playback Controls ────────────────────────────────────────────
 
   playTrack(track: Track, list?: Track[]): void {
+    this.consecutiveAutoSkips = 0;
+    this.userInitiatedPlay = true;
+    this.activeMirrorQueue = null;
     if (list && list.length > 0) {
-      const idx = list.findIndex((t) => t.videoId === track.videoId);
+      const idx = list.findIndex((t) => t.id === track.id || t.videoId === track.videoId);
       this.queue.set([...list]);
       this.currentIndex.set(idx >= 0 ? idx : 0);
     } else {
-      const existing = this.queue().findIndex((t) => t.videoId === track.videoId);
+      const existing = this.queue().findIndex(
+        (t) => t.id === track.id || t.videoId === track.videoId,
+      );
       if (existing >= 0) {
         this.currentIndex.set(existing);
       } else {
@@ -200,57 +247,17 @@ export class PlayerEngine {
         this.currentIndex.set(0);
       }
     }
-    this.startCurrentTrack();
+    this.startCurrentTrack(0);
   }
 
   playCollection(tracks: Track[], startIndex = 0): void {
     if (!tracks.length) return;
+    this.consecutiveAutoSkips = 0;
+    this.userInitiatedPlay = true;
+    this.activeMirrorQueue = null;
     this.queue.set([...tracks]);
     this.currentIndex.set(Math.min(startIndex, tracks.length - 1));
-    this.startCurrentTrack();
-  }
-
-  addToQueue(track: Track): void {
-    this.queue.update((q) => {
-      if (q.some((item) => item.videoId === track.videoId)) return q;
-      return [...q, track];
-    });
-  }
-
-  removeFromQueue(index: number): void {
-    const cur = this.currentIndex();
-    this.queue.update((q) => q.filter((_, i) => i !== index));
-    if (index < cur) {
-      this.currentIndex.set(Math.max(0, cur - 1));
-    }
-  }
-
-  clearUpNext(): void {
-    const active = this.currentTrack();
-    if (active) {
-      this.queue.set([active]);
-      this.currentIndex.set(0);
-    }
-  }
-
-  /** Upgrades thumbnails/albums in active queue when HD studio artwork resolves */
-  syncQueueCovers(enriched: Track[]): void {
-    if (!enriched.length) return;
-    const map = new Map(enriched.map((t) => [t.videoId, t]));
-    this.queue.update((q) =>
-      q.map((item) => {
-        const hit = map.get(item.videoId);
-        if (!hit) return item;
-        return {
-          ...item,
-          thumbnail: hit.thumbnail,
-          artworkSource: hit.artworkSource,
-          isSquareArt: hit.isSquareArt,
-          sourceKind: hit.sourceKind,
-          album: hit.album ?? item.album,
-        };
-      }),
-    );
+    this.startCurrentTrack(0);
   }
 
   playShuffled(tracks: Track[]): void {
@@ -268,30 +275,69 @@ export class PlayerEngine {
     const track = this.currentTrack();
     if (!track) return;
 
-    if (!this.ytReady || !this.ytPlayer) {
-      this.isBuffering.set(true);
-      this.recordRecentlyPlayed(track);
-      this.updateMediaSession(track);
-      this.ensureYoutubeInitialized(track.videoId);
+    if (!this.hasStartedPlayback()) {
+      this.userInitiatedPlay = true;
+      this.startCurrentTrack(0);
+      return;
+    }
+
+    if (this.activeEngine() === 'native' && this.nativeAudio.hasSource()) {
+      if (this.isPlaying()) {
+        this.userWantsPlay = false;
+        this.nativeAudio.pause();
+        this.isPlaying.set(false);
+        this.mediaSession.setPlaybackState('paused');
+      } else {
+        this.userWantsPlay = true;
+        this.userInitiatedPlay = true;
+        void this.nativeAudio.resume().then((ok) => {
+          if (!ok) this.fallbackToYoutube(track, this.currentTime(), this.playSeq);
+        });
+      }
+      return;
+    }
+
+    if (!this.ytController.isReady()) {
+      this.userInitiatedPlay = true;
+      this.startCurrentTrack(this.currentTime());
       return;
     }
 
     if (this.isPlaying()) {
-      this.safeYtCall(() => this.ytPlayer?.pauseVideo());
+      this.userWantsPlay = false;
+      this.ytController.pause();
       this.isPlaying.set(false);
+      this.mediaSession.setPlaybackState('paused');
     } else {
-      this.safeYtCall(() => this.ytPlayer?.playVideo());
+      this.userWantsPlay = true;
+      this.ytController.play();
       this.isPlaying.set(true);
+      this.mediaSession.setPlaybackState('playing');
     }
   }
 
   next(): void {
+    this.userInitiatedPlay = true;
+    this.consecutiveAutoSkips = 0;
+    this.advanceQueueIndex();
+  }
+
+  private autoAdvanceNext(): void {
+    this.userInitiatedPlay = false;
+    this.advanceQueueIndex();
+  }
+
+  private advanceQueueIndex(): void {
     const q = this.queue();
     if (!q.length) return;
 
     if (this.repeat() === 'one') {
       this.seekTo(0);
-      this.safeYtCall(() => this.ytPlayer?.playVideo());
+      if (this.activeEngine() === 'native') {
+        void this.nativeAudio.resume();
+      } else {
+        this.ytController.play();
+      }
       return;
     }
 
@@ -312,17 +358,17 @@ export class PlayerEngine {
         if (fresh.length) {
           this.queue.update((curr) => [...curr, ...fresh]);
           this.currentIndex.set(q.length);
-          this.startCurrentTrack();
+          this.startCurrentTrack(0);
         } else {
           this.currentIndex.set(0);
-          this.startCurrentTrack();
+          this.startCurrentTrack(0);
         }
       });
       return;
     }
 
     this.currentIndex.set(nextIdx);
-    this.startCurrentTrack();
+    this.startCurrentTrack(0);
   }
 
   previous(): void {
@@ -332,17 +378,23 @@ export class PlayerEngine {
     }
     const q = this.queue();
     if (!q.length) return;
+    this.userInitiatedPlay = true;
+    this.consecutiveAutoSkips = 0;
     const prevIdx = (this.currentIndex() - 1 + q.length) % q.length;
     this.currentIndex.set(prevIdx);
-    this.startCurrentTrack();
+    this.startCurrentTrack(0);
   }
 
   seekTo(seconds: number): void {
     const clamped = Math.max(0, Math.min(seconds, this.duration() || seconds));
     this.currentTime.set(clamped);
-    if (this.ytReady && this.ytPlayer) {
-      this.safeYtCall(() => this.ytPlayer?.seekTo(clamped, true));
+
+    if (this.activeEngine() === 'native') {
+      this.nativeAudio.seekTo(clamped);
+    } else {
+      this.ytController.seekTo(clamped);
     }
+    this.mediaSession.syncPosition(clamped, this.duration(), true);
   }
 
   setVolume(val: number): void {
@@ -350,23 +402,18 @@ export class PlayerEngine {
     this.volume.set(clamped);
     if (clamped > 0 && this.muted()) {
       this.muted.set(false);
-      this.safeYtCall(() => this.ytPlayer?.unMute());
+      this.nativeAudio.setMuted(false);
+      this.ytController.setMuted(false);
     }
-    if (this.ytReady && this.ytPlayer) {
-      this.safeYtCall(() => this.ytPlayer?.setVolume(clamped));
-    }
+    this.nativeAudio.setVolume(clamped);
+    this.ytController.setVolume(clamped);
   }
 
   toggleMute(): void {
     const nextMuted = !this.muted();
     this.muted.set(nextMuted);
-    if (this.ytReady && this.ytPlayer) {
-      if (nextMuted) {
-        this.safeYtCall(() => this.ytPlayer?.mute());
-      } else {
-        this.safeYtCall(() => this.ytPlayer?.unMute());
-      }
-    }
+    this.nativeAudio.setMuted(nextMuted);
+    this.ytController.setMuted(nextMuted);
   }
 
   toggleShuffle(): void {
@@ -378,13 +425,11 @@ export class PlayerEngine {
   }
 
   openStage(mode?: 'music' | 'video'): void {
-    if (mode) {
-      this.stageMode.set(mode);
-    }
+    const active = this.currentTrack();
+    if (!active) return;
     this.stageOpen.set(true);
-    if (mode === 'video' && this.currentTrack()) {
-      this.ensureYoutubeInitialized(this.currentTrack()!.videoId);
-    }
+    if (mode) this.setStageMode(mode);
+    this.upgradeTrackCoverAsync(active);
   }
 
   closeStage(): void {
@@ -392,12 +437,28 @@ export class PlayerEngine {
   }
 
   setStageMode(mode: 'music' | 'video'): void {
+    const active = this.currentTrack();
+    if (!active) return;
+    const prev = this.stageMode();
     this.stageMode.set(mode);
-    if (mode === 'video') {
-      this.stageOpen.set(true);
-      if (this.currentTrack()) {
-        this.ensureYoutubeInitialized(this.currentTrack()!.videoId);
+    if (mode === 'video') this.stageOpen.set(true);
+
+    if (!this.hasStartedPlayback()) return;
+
+    const resumeAt = Math.floor(this.currentTime());
+    if (mode === 'video' && this.activeEngine() !== 'youtube') {
+      this.nativeAudio.stop();
+      this.activeEngine.set('youtube');
+      this.backgroundReady.set(false);
+      this.qualityLabel.set('YouTube Video');
+      this.isBuffering.set(true);
+      if (active.videoId.startsWith('resolve:')) {
+        void this.resolveLazyYoutubeAndPlay(active, resumeAt, this.playSeq, true);
+      } else {
+        this.ytController.loadVideo(active.videoId, resumeAt, this.volume(), this.muted());
       }
+    } else if (mode === 'music' && prev === 'video' && this.activeEngine() === 'youtube') {
+      void this.tryUpgradeToNativeAudio(active, resumeAt, this.playSeq);
     }
   }
 
@@ -405,23 +466,90 @@ export class PlayerEngine {
     this.queueOpen.update((v) => !v);
   }
 
-  // ─── Guest Mode Library Actions ───────────────────────────────────
+  addToQueue(track: Track): void {
+    this.queue.update((q) => {
+      if (q.some((item) => item.id === track.id || item.videoId === track.videoId)) return q;
+      return [...q, track];
+    });
+  }
+
+  removeFromQueue(index: number): void {
+    const cur = this.currentIndex();
+    this.queue.update((q) => q.filter((_, i) => i !== index));
+    if (index < cur) {
+      this.currentIndex.set(Math.max(0, cur - 1));
+    }
+  }
+
+  clearUpNext(): void {
+    const active = this.currentTrack();
+    if (active) {
+      this.queue.set([active]);
+      this.currentIndex.set(0);
+    }
+  }
+
+  syncQueueCovers(enriched: Track[]): void {
+    if (!enriched.length) return;
+    const map = new Map(enriched.map((t) => [t.videoId, t]));
+    this.queue.update((q) =>
+      q.map((item) => {
+        const hit = map.get(item.videoId);
+        if (!hit) return item;
+        return {
+          ...item,
+          thumbnail: hit.thumbnail,
+          artworkSource: hit.artworkSource,
+          isSquareArt: hit.isSquareArt,
+          sourceKind: hit.sourceKind,
+          album: hit.album ?? item.album,
+          albumId: hit.albumId ?? item.albumId,
+          releaseKind: hit.releaseKind ?? item.releaseKind,
+        };
+      }),
+    );
+  }
+
+  // ─── Library Actions (Guest Local Storage ⇄ Live Cloud Firestore Sync) ───
+
   isLiked(videoId: string): boolean {
     return this.likedIds().has(videoId);
   }
 
   toggleLike(track: Track): void {
+    const exists = this.likedTracks().some((t) => t.videoId === track.videoId);
     this.likedTracks.update((list) => {
-      const exists = list.some((t) => t.videoId === track.videoId);
       const next = exists ? list.filter((t) => t.videoId !== track.videoId) : [track, ...list];
-      this.saveStorage(STORAGE_LIKED, next);
+      if (!this.cloud.isSignedIn()) this.saveStorage(STORAGE_LIKED, next);
       return next;
     });
+    if (this.cloud.isSignedIn()) {
+      void (exists
+        ? this.cloud.removeLikedSong(track.videoId)
+        : this.cloud.addLikedSong(track)
+      ).catch(() => this.showNotice('Could not sync like right now.'));
+    }
   }
 
-  createPlaylist(name: string, initialTrack?: Track): UserPlaylist | null {
+  async createPlaylist(name: string, initialTrack?: Track): Promise<UserPlaylist | null> {
     const trimmed = name.trim();
     if (!trimmed) return null;
+
+    if (this.cloud.isSignedIn()) {
+      try {
+        const created = await this.cloud.createPlaylist(trimmed, initialTrack);
+        if (created) {
+          this.playlists.update((list) =>
+            list.some((p) => p.id === created.id) ? list : [created, ...list],
+          );
+          return created;
+        }
+      } catch {
+        this.showNotice('Could not save playlist to cloud.');
+      }
+      return null;
+    }
+
     const pl: UserPlaylist = {
       id: `pl-${Date.now()}`,
       name: trimmed,
@@ -439,9 +567,14 @@ export class PlayerEngine {
   deletePlaylist(playlistId: string): void {
     this.playlists.update((list) => {
       const next = list.filter((p) => p.id !== playlistId);
-      this.saveStorage(STORAGE_PLAYLISTS, next);
+      if (!this.cloud.isSignedIn()) this.saveStorage(STORAGE_PLAYLISTS, next);
       return next;
     });
+    if (this.cloud.isSignedIn()) {
+      void this.cloud
+        .deletePlaylist(playlistId)
+        .catch(() => this.showNotice('Could not delete cloud playlist.'));
+    }
   }
 
   addTrackToPlaylist(playlistId: string, track: Track): void {
@@ -449,11 +582,16 @@ export class PlayerEngine {
       const next = list.map((pl) => {
         if (pl.id !== playlistId) return pl;
         if (pl.tracks.some((t) => t.videoId === track.videoId)) return pl;
-        return {...pl, tracks: [...pl.tracks, track]};
+        return {...pl, tracks: [track, ...pl.tracks]};
       });
-      this.saveStorage(STORAGE_PLAYLISTS, next);
+      if (!this.cloud.isSignedIn()) this.saveStorage(STORAGE_PLAYLISTS, next);
       return next;
     });
+    if (this.cloud.isSignedIn()) {
+      void this.cloud
+        .addTrackToPlaylist(playlistId, track)
+        .catch(() => this.showNotice('Could not add track to cloud playlist.'));
+    }
   }
 
   removeTrackFromPlaylist(playlistId: string, videoId: string): void {
@@ -462,158 +600,418 @@ export class PlayerEngine {
         if (pl.id !== playlistId) return pl;
         return {...pl, tracks: pl.tracks.filter((t) => t.videoId !== videoId)};
       });
-      this.saveStorage(STORAGE_PLAYLISTS, next);
+      if (!this.cloud.isSignedIn()) this.saveStorage(STORAGE_PLAYLISTS, next);
       return next;
     });
+    if (this.cloud.isSignedIn()) {
+      void this.cloud
+        .removeTrackFromPlaylist(playlistId, videoId)
+        .catch(() => this.showNotice('Could not update cloud playlist.'));
+    }
   }
 
-  // ─── Internals ────────────────────────────────────────────────────
-  private startCurrentTrack(): void {
+  // ─── Modular Playback Pipeline ────────────────────────────────────
+
+  private startCurrentTrack(startSeconds = 0): void {
     const track = this.currentTrack();
     if (!track) return;
 
-    this.currentTime.set(0);
+    const seq = ++this.playSeq;
+    const trackKey = this.mirrorKeyFor(track);
+    if (this.activeMirrorQueue && this.activeMirrorQueue.trackKey !== trackKey) {
+      this.activeMirrorQueue = null;
+    }
+
+    this.hasStartedPlayback.set(true);
+    this.userWantsPlay = true;
+    this.currentTime.set(startSeconds);
     this.duration.set(track.durationSec || 210);
     this.isBuffering.set(true);
+    this.isPlaying.set(false);
+    this.clearStallGuard();
     this.recordRecentlyPlayed(track);
-    this.updateMediaSession(track);
-    this.ensureYoutubeInitialized(track.videoId);
+    this.syncMediaSessionTrack(track);
+    this.upgradeTrackCoverAsync(track);
 
-    // Upgrade cover art to verified 600x600 studio artwork asynchronously when not yet studio art
-    if (track.artworkSource !== 'studio') {
-      void this.musicEngine.resolveCover(track).then((cov) => {
-        if (!cov) return;
-        const upgraded: Track = {
-          ...track,
-          thumbnail: cov.artworkUrl,
-          artworkSource: cov.artworkSource,
-          isSquareArt: cov.isSquareArt,
-          sourceKind: cov.sourceKind,
-          album: cov.album ?? track.album,
-        };
-        this.syncQueueCovers([upgraded]);
-        if (this.currentTrack()?.videoId === track.videoId) {
-          this.updateMediaSession(upgraded);
+    // Cinema Video Mode -> isolated YoutubeIframeController
+    if (this.stageMode() === 'video') {
+      this.nativeAudio.stop();
+      this.activeEngine.set('youtube');
+      this.backgroundReady.set(false);
+      this.qualityLabel.set('YouTube Video');
+      this.armStallGuard();
+      if (track.videoId.startsWith('resolve:')) {
+        void this.resolveLazyYoutubeAndPlay(track, startSeconds, seq, true);
+      } else {
+        this.ytController.loadVideo(track.videoId, startSeconds, this.volume(), this.muted());
+      }
+      this.prefetchNextInQueue();
+      return;
+    }
+
+    // Music Mode -> Local PC Disk (0ms) -> Native Audio Stream (SoundCloud OR YouTube Direct Proxy) -> YT Fallback
+    this.ytController.deactivateSilent();
+    this.nativeAudio.stop();
+    this.armStallGuard();
+
+    void this.downloads.getLocalPlaybackUrl(track).then((localSrc) => {
+      if (seq !== this.playSeq) return;
+      if (localSrc && this.nativeAudio.hasElement()) {
+        void this.playNativeStream(
+          track,
+          {
+            schemaVersion: '2.0',
+            videoId: track.videoId,
+            engine: 'a7-local-pc-disk',
+            mode: 'direct_audio',
+            source: 'local-pc',
+            streamUrl: localSrc.objectUrl,
+            mimeType:
+              localSrc.ext === 'webm'
+                ? 'audio/webm'
+                : localSrc.ext === 'mp3'
+                  ? 'audio/mpeg'
+                  : 'audio/mp4',
+            qualityLabel: `Offline · ${localSrc.bitrateLabel}`,
+            durationSec: track.durationSec || null,
+            backgroundCapable: true,
+            expiresAtMs: 0,
+            cached: true,
+            latencyMs: 0,
+          },
+          startSeconds,
+          seq,
+        );
+        return;
+      }
+
+      void this.musicEngine.resolveStream(track).then((resolved) => {
+        if (seq !== this.playSeq) return;
+        if (resolved?.streamUrl && this.nativeAudio.hasElement()) {
+          // If `/api/music/stream` resolved a real YouTube ID for a `resolve:` chart track, patch it silently
+          if (
+            track.videoId.startsWith('resolve:') &&
+            resolved.videoId &&
+            /^[a-zA-Z0-9_-]{11}$/.test(resolved.videoId)
+          ) {
+            const idx = this.currentIndex();
+            this.queue.update((q) =>
+              q.map((item, i) => (i === idx ? {...item, videoId: resolved.videoId} : item)),
+            );
+          }
+          void this.playNativeStream(track, resolved, startSeconds, seq);
+        } else {
+          this.fallbackToYoutube(track, startSeconds, seq);
         }
       });
+    });
+  }
+
+  private async tryUpgradeToNativeAudio(
+    track: Track,
+    resumeAt: number,
+    seq: number,
+  ): Promise<void> {
+    const resolved = await this.musicEngine.resolveStream(track);
+    if (seq !== this.playSeq || this.stageMode() !== 'music') return;
+    if (resolved?.streamUrl && this.nativeAudio.hasElement()) {
+      this.ytController.deactivateSilent();
+      void this.playNativeStream(track, resolved, resumeAt, seq);
     }
   }
 
-  private handleYtState(state: number): void {
-    const PS = window.YT?.PlayerState;
-    if (!PS) return;
-
-    if (state === PS.PLAYING) {
-      this.consecutiveErrors = 0;
-      this.clearStallGuard();
-      this.isPlaying.set(true);
-      this.isBuffering.set(false);
-      const dur = this.safeYtNumber(() => this.ytPlayer?.getDuration() ?? 0);
-      if (dur > 0) this.duration.set(Math.floor(dur));
-      this.startProgressPolling();
-    } else if (state === PS.PAUSED) {
-      this.clearStallGuard();
-      this.isPlaying.set(false);
-      this.isBuffering.set(false);
-      this.stopProgressPolling();
-    } else if (state === PS.BUFFERING) {
-      this.isBuffering.set(true);
-      this.armStallGuard();
-    } else if (state === PS.ENDED) {
-      this.clearStallGuard();
-      this.isPlaying.set(false);
-      this.stopProgressPolling();
-      this.next();
+  private async playNativeStream(
+    track: Track,
+    resolved: StreamResolution,
+    startSeconds: number,
+    seq: number,
+  ): Promise<void> {
+    if (!resolved.streamUrl || seq !== this.playSeq) {
+      this.fallbackToYoutube(track, startSeconds, seq);
+      return;
     }
+
+    this.activeEngine.set('native');
+    this.backgroundReady.set(true);
+    this.qualityLabel.set(resolved.qualityLabel ?? 'HQ Audio');
+
+    const isHls = resolved.mode === 'hls_audio' || resolved.streamUrl.includes('.m3u8');
+    const started = await this.nativeAudio.playStream({
+      url: resolved.streamUrl,
+      isHls,
+      startSeconds,
+      volume: this.volume(),
+      muted: this.muted(),
+      isStillCurrent: () => seq === this.playSeq,
+    });
+
+    if (seq !== this.playSeq) return;
+    if (!started) {
+      this.fallbackToYoutube(track, startSeconds, seq);
+    } else {
+      this.prefetchNextInQueue();
+    }
+  }
+
+  private fallbackToYoutube(track: Track, startSeconds: number, seq: number): void {
+    if (seq !== this.playSeq) return;
+    this.nativeAudio.stop();
+    this.activeEngine.set('youtube');
+    this.backgroundReady.set(false);
+    this.qualityLabel.set('YouTube Audio');
+    this.armStallGuard();
+
+    if (track.videoId.startsWith('resolve:')) {
+      void this.resolveLazyYoutubeAndPlay(track, startSeconds, seq, false);
+    } else {
+      this.ytController.loadVideo(track.videoId, startSeconds, this.volume(), this.muted());
+    }
+    this.prefetchNextInQueue();
+  }
+
+  private async resolveLazyYoutubeAndPlay(
+    track: Track,
+    startSeconds: number,
+    seq: number,
+    isVideoStage: boolean,
+  ): Promise<void> {
+    const mirrors = await this.musicEngine.resolvePlayableMirrors(track);
+    if (seq !== this.playSeq) return;
+
+    const first = mirrors[0];
+    if (!first) {
+      this.handleTrackExhausted(track);
+      return;
+    }
+
+    this.activeMirrorQueue = {
+      trackKey: this.mirrorKeyFor(track),
+      triedIds: new Set([first.videoId]),
+      pending: mirrors.slice(1),
+      attempts: 1,
+      fetched: true,
+    };
+
+    const idx = this.currentIndex();
+    const patched: Track = {
+      ...track,
+      videoId: first.videoId,
+      durationSec: track.durationSec || first.durationSec,
+      durationLabel: track.durationLabel || first.durationLabel,
+    };
+    this.queue.update((q) => q.map((item, i) => (i === idx ? patched : item)));
+    this.qualityLabel.set(isVideoStage ? 'YouTube Video' : 'YouTube Audio');
+    this.ytController.loadVideo(patched.videoId, startSeconds, this.volume(), this.muted());
   }
 
   private handleYtError(code: number): void {
+    if (this.activeEngine() !== 'youtube') return;
     this.clearStallGuard();
     this.isBuffering.set(false);
     this.isPlaying.set(false);
-    this.stopProgressPolling();
 
     const failedTrack = this.currentTrack();
-    this.consecutiveErrors += 1;
-
-    if (this.consecutiveErrors >= 4) {
-      this.showNotice('Playback paused — select another track to continue.');
-      this.consecutiveErrors = 0;
-      return;
-    }
-
-    // Attempt seamless swap to an embeddable audio-equivalent source for restricted videos (100 / 101 / 150)
     if (
       failedTrack &&
-      (code === 100 || code === 101 || code === 150 || code === 2) &&
-      !this.attemptedRecoveryIds.has(failedTrack.videoId)
+      (code === 100 || code === 101 || code === 150 || code === 2 || code === 5)
     ) {
-      this.attemptedRecoveryIds.add(failedTrack.videoId);
-      if (this.attemptedRecoveryIds.size > 40) {
-        this.attemptedRecoveryIds.clear();
-        this.attemptedRecoveryIds.add(failedTrack.videoId);
-      }
-
-      this.showNotice(`Finding playable audio for "${failedTrack.title}"...`);
-      const failedIdx = this.currentIndex();
-      void this.musicEngine
-        .searchSilent(`${failedTrack.artist} ${failedTrack.title} audio`, 6)
-        .then((alts) => {
-          const replacement = alts.find(
-            (a) =>
-              a.videoId !== failedTrack.videoId && !this.attemptedRecoveryIds.has(a.videoId),
-          );
-          if (replacement && this.currentTrack()?.videoId === failedTrack.videoId) {
-            const patched: Track = {
-              ...failedTrack,
-              id: replacement.videoId,
-              videoId: replacement.videoId,
-              durationSec: replacement.durationSec || failedTrack.durationSec,
-              durationLabel: replacement.durationLabel || failedTrack.durationLabel,
-            };
-            this.queue.update((q) =>
-              q.map((item, idx) => (idx === failedIdx ? patched : item)),
-            );
-            this.isBuffering.set(true);
-            this.ensureYoutubeInitialized(patched.videoId);
-          } else if (this.queue().length > 1) {
-            this.showNotice('Track restricted on web — playing next');
-            this.next();
-          } else {
-            this.showNotice('This track is restricted from web playback.');
-          }
-        });
+      void this.tryRecoverPlayableMirror(failedTrack, this.playSeq);
       return;
     }
 
-    if (this.queue().length > 1) {
-      this.showNotice('Track unavailable — playing next');
-      this.next();
-    } else {
-      this.showNotice('Unable to stream this track right now.');
+    this.handleTrackExhausted(failedTrack);
+  }
+
+  private async tryRecoverPlayableMirror(failedTrack: Track, seq: number): Promise<void> {
+    if (seq !== this.playSeq) return;
+    const trackKey = this.mirrorKeyFor(failedTrack);
+
+    if (!this.activeMirrorQueue || this.activeMirrorQueue.trackKey !== trackKey) {
+      this.activeMirrorQueue = {
+        trackKey,
+        triedIds: new Set<string>(),
+        pending: [],
+        attempts: 0,
+        fetched: false,
+      };
     }
+
+    const mq = this.activeMirrorQueue;
+    if (failedTrack.videoId && !failedTrack.videoId.startsWith('resolve:')) {
+      mq.triedIds.add(failedTrack.videoId);
+    }
+
+    if (mq.attempts >= 2) {
+      this.handleTrackExhausted(failedTrack);
+      return;
+    }
+
+    if (mq.pending.length === 0 && !mq.fetched) {
+      mq.fetched = true;
+      this.isBuffering.set(true);
+      const mirrors = await this.musicEngine.resolvePlayableMirrors(
+        failedTrack,
+        Array.from(mq.triedIds),
+      );
+      if (seq !== this.playSeq) return;
+      mq.pending = mirrors.filter((m) => m.videoId && !mq.triedIds.has(m.videoId));
+    }
+
+    const replacement = mq.pending.shift();
+    if (replacement && seq === this.playSeq) {
+      mq.triedIds.add(replacement.videoId);
+      mq.attempts += 1;
+
+      const idx = this.currentIndex();
+      const current = this.currentTrack();
+      if (!current) return;
+
+      const patched: Track = {
+        ...current,
+        videoId: replacement.videoId,
+        durationSec: current.durationSec || replacement.durationSec,
+        durationLabel: current.durationLabel || replacement.durationLabel,
+      };
+      this.queue.update((q) => q.map((item, i) => (i === idx ? patched : item)));
+      this.isBuffering.set(true);
+      this.armStallGuard();
+      this.ytController.loadVideo(patched.videoId, 0, this.volume(), this.muted());
+      return;
+    }
+
+    this.handleTrackExhausted(failedTrack);
+  }
+
+  /**
+   * Anti-Cascade Failure Policy:
+   * - If the user explicitly clicked this track, NEVER run away skipping next -> next -> next!
+   *   Stay cleanly on the selected track so the user stays in full control.
+   * - During continuous auto-advance, allow at most 2 skips before pausing cleanly.
+   */
+  private handleTrackExhausted(failedTrack: Track | null): void {
+    this.clearStallGuard();
+    this.isBuffering.set(false);
+    this.isPlaying.set(false);
+
+    if (this.userInitiatedPlay || this.queue().length <= 1) {
+      this.showNotice(
+        failedTrack
+          ? `Could not load "${failedTrack.title}" right now — tap Play to retry.`
+          : 'Could not load this track right now.',
+      );
+      return;
+    }
+
+    this.consecutiveAutoSkips += 1;
+    if (this.consecutiveAutoSkips > 2) {
+      this.consecutiveAutoSkips = 0;
+      this.showNotice('Playback paused — select a track to continue.');
+      return;
+    }
+
+    this.showNotice(
+      failedTrack
+        ? `"${failedTrack.title}" unavailable — playing next`
+        : 'Track unavailable — playing next',
+    );
+    this.autoAdvanceNext();
+  }
+
+  // ─── Auxiliary Helpers ────────────────────────────────────────────
+
+  private mirrorKeyFor(track: Track): string {
+    return `${track.id}::${track.artist.toLowerCase()}::${track.title.toLowerCase()}`;
+  }
+
+  private upgradeTrackCoverAsync(track: Track): void {
+    const needsLookup =
+      track.artworkSource !== 'studio' ||
+      (!track.albumId && !track.releaseKind) ||
+      track.thumbnail.includes('/hqdefault') ||
+      track.thumbnail.includes('/mqdefault') ||
+      track.thumbnail.includes('/sddefault');
+
+    if (!needsLookup) {
+      const hdThumb = upgradeArtworkToHd(track.thumbnail, 1200);
+      if (hdThumb && hdThumb !== track.thumbnail) {
+        this.syncQueueCovers([{...track, thumbnail: hdThumb}]);
+      }
+      return;
+    }
+
+    void this.musicEngine.resolveCover(track).then((cov) => {
+      if (!cov?.artworkUrl) return;
+      const hdUrl = upgradeArtworkToHd(cov.artworkUrl, 1200);
+      const upgraded: Track = {
+        ...track,
+        thumbnail: hdUrl,
+        artworkSource: cov.artworkSource,
+        isSquareArt: cov.isSquareArt,
+        sourceKind: cov.sourceKind,
+        album: cov.album ?? track.album,
+        albumId: cov.albumId ?? track.albumId,
+        releaseKind: cov.releaseKind ?? track.releaseKind,
+      };
+      this.syncQueueCovers([upgraded]);
+      if (this.currentTrack()?.videoId === track.videoId) {
+        this.syncMediaSessionTrack(upgraded);
+      }
+    });
+  }
+
+  private prefetchNextInQueue(): void {
+    const q = this.queue();
+    if (q.length <= 1) return;
+    const nextIdx = (this.currentIndex() + 1) % q.length;
+    const nextTrack = q[nextIdx];
+    if (nextTrack) {
+      this.musicEngine.prefetchStream(nextTrack);
+      this.upgradeTrackCoverAsync(nextTrack);
+    }
+  }
+
+  private syncMediaSessionTrack(track: Track): void {
+    this.mediaSession.updateMetadata(track, {
+      onPlay: () => {
+        if (!this.isPlaying()) this.togglePlay();
+      },
+      onPause: () => {
+        if (this.isPlaying()) this.togglePlay();
+      },
+      onPrevious: () => this.previous(),
+      onNext: () => this.next(),
+      onSeekTo: (sec) => this.seekTo(sec),
+      onSeekDelta: (delta) => this.seekTo(Math.max(0, this.currentTime() + delta)),
+    });
   }
 
   private showNotice(message: string): void {
     this.playbackNotice.set(message);
     if (!isPlatformBrowser(this.platformId)) return;
-    if (this.noticeTimer !== null) {
-      window.clearTimeout(this.noticeTimer);
-    }
+    if (this.noticeTimer !== null) window.clearTimeout(this.noticeTimer);
     this.noticeTimer = window.setTimeout(() => {
       this.playbackNotice.set(null);
       this.noticeTimer = null;
-    }, 3200);
+    }, 3400);
   }
 
   private armStallGuard(): void {
     if (!isPlatformBrowser(this.platformId)) return;
     this.clearStallGuard();
+    const seqAtArm = this.playSeq;
     this.stallTimer = window.setTimeout(() => {
-      if (this.isBuffering() && !this.isPlaying()) {
-        this.isBuffering.set(false);
-      }
       this.stallTimer = null;
+      if (seqAtArm !== this.playSeq) return;
+      if (this.isBuffering() && !this.isPlaying()) {
+        const track = this.currentTrack();
+        if (this.activeEngine() === 'native' && track) {
+          this.fallbackToYoutube(track, this.currentTime(), seqAtArm);
+        } else if (this.activeEngine() === 'youtube' && track) {
+          void this.tryRecoverPlayableMirror(track, seqAtArm);
+        } else {
+          this.isBuffering.set(false);
+        }
+      }
     }, 12000);
   }
 
@@ -624,104 +1022,30 @@ export class PlayerEngine {
     }
   }
 
-  private safeYtCall(fn: () => void): void {
-    try {
-      fn();
-    } catch {
-      // Guard against transient YouTube iframe lifecycle transitions
-    }
-  }
-
-  private safeYtNumber(fn: () => number): number {
-    try {
-      const n = fn();
-      return typeof n === 'number' && Number.isFinite(n) ? n : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  private startProgressPolling(): void {
-    if (!isPlatformBrowser(this.platformId)) return;
-    this.stopProgressPolling();
-    this.pollTimer = window.setInterval(() => {
-      if (this.ytPlayer && this.isPlaying()) {
-        const t = this.safeYtNumber(() => this.ytPlayer?.getCurrentTime() ?? 0);
-        const d = this.safeYtNumber(() => this.ytPlayer?.getDuration() ?? 0);
-        if (t >= 0) {
-          this.currentTime.set(t);
-        }
-        if (d > 0) {
-          this.duration.set(d);
-        }
-      }
-    }, 300);
-  }
-
-  private stopProgressPolling(): void {
-    if (this.pollTimer !== null && isPlatformBrowser(this.platformId)) {
-      window.clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-  }
-
-  private loadYoutubeApi(): Promise<void> {
-    if (window.YT?.Player) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      const existingScript = this.document.getElementById('yt-iframe-api-script');
-      const prevCallback = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        if (prevCallback) prevCallback();
-        resolve();
-      };
-      if (!existingScript) {
-        const tag = this.document.createElement('script');
-        tag.id = 'yt-iframe-api-script';
-        tag.src = 'https://www.youtube.com/iframe_api';
-        tag.async = true;
-        this.document.head.appendChild(tag);
-      }
-    });
-  }
-
   private recordRecentlyPlayed(track: Track): void {
     this.recentlyPlayed.update((list) => {
-      const next = [track, ...list.filter((t) => t.videoId !== track.videoId)].slice(0, 30);
+      const next = [track, ...list.filter((t) => t.id !== track.id && t.videoId !== track.videoId)].slice(
+        0,
+        30,
+      );
       this.saveStorage(STORAGE_RECENT, next);
       return next;
     });
   }
 
-  private updateMediaSession(track: Track): void {
-    if (!isPlatformBrowser(this.platformId) || !('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: track.title,
-        artist: track.artist,
-        album: track.album ?? 'A7 Music',
-        artwork: [{src: track.thumbnail, sizes: '480x360', type: 'image/jpeg'}],
-      });
-      navigator.mediaSession.setActionHandler('play', () => this.togglePlay());
-      navigator.mediaSession.setActionHandler('pause', () => this.togglePlay());
-      navigator.mediaSession.setActionHandler('previoustrack', () => this.previous());
-      navigator.mediaSession.setActionHandler('nexttrack', () => this.next());
-    } catch {
-      // MediaSession optional
-    }
+  private hydrateGuestLibrary(): void {
+    this.likedTracks.set(this.readStorage<Track[]>(STORAGE_LIKED) ?? []);
+    this.recentlyPlayed.set(this.readStorage<Track[]>(STORAGE_RECENT) ?? []);
+    this.playlists.set(this.readStorage<UserPlaylist[]>(STORAGE_PLAYLISTS) ?? []);
   }
 
-  private hydrateGuestLibrary(): void {
+  private readStorage<T>(key: string): T | null {
+    if (!isPlatformBrowser(this.platformId)) return null;
     try {
-      const liked = localStorage.getItem(STORAGE_LIKED);
-      if (liked) this.likedTracks.set(JSON.parse(liked) as Track[]);
-      const recent = localStorage.getItem(STORAGE_RECENT);
-      if (recent) this.recentlyPlayed.set(JSON.parse(recent) as Track[]);
-      const pls = localStorage.getItem(STORAGE_PLAYLISTS);
-      if (pls) this.playlists.set(JSON.parse(pls) as UserPlaylist[]);
+      const raw = localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as T) : null;
     } catch {
-      // Ignore storage parse failures
+      return null;
     }
   }
 
@@ -730,12 +1054,12 @@ export class PlayerEngine {
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {
-      // Storage quota or private mode
+      // Ignore quota errors
     }
   }
 
-  private formatSeconds(total: number): string {
-    const safe = Math.max(0, Math.floor(total));
+  private formatSeconds(sec: number): string {
+    const safe = Math.max(0, Math.floor(sec || 0));
     const m = Math.floor(safe / 60);
     const s = safe % 60;
     return `${m}:${String(s).padStart(2, '0')}`;

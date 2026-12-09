@@ -35,8 +35,9 @@ interface TocItem {
               Privacy Policy
             </h1>
             <p class="text-[16px] leading-[1.6] text-[#515154] dark:text-[#b4b4bd]">
-              How A7 Music handles your personal library, optional Google &amp; YouTube read-only
-              sync, security architecture, and your rights to revoke or permanently delete data.
+              How A7 Music handles your personal library across iPhone (iOS), Android, and the Web
+              Player, optional Google &amp; YouTube read-only sync, security architecture, and your
+              rights to revoke or permanently delete data.
             </p>
           </div>
 
@@ -50,7 +51,7 @@ interface TocItem {
             <span aria-hidden="true" class="hidden sm:inline text-black/20 dark:text-white/20">&middot;</span>
             <div>
               <span class="text-[#6e6e73] dark:text-[#86868b]">Last Updated:</span>
-              <span class="ml-1.5 font-medium text-[#1d1d1f] dark:text-[#f5f5f7]">December 3, 2026</span>
+              <span class="ml-1.5 font-medium text-[#1d1d1f] dark:text-[#f5f5f7]">December 4, 2026</span>
             </div>
             <span aria-hidden="true" class="hidden sm:inline text-black/20 dark:text-white/20">&middot;</span>
             <div>
@@ -81,8 +82,8 @@ interface TocItem {
               Local Guest Mode
             </h2>
             <p class="text-[13px] leading-relaxed text-[#515154] dark:text-[#a1a1aa]">
-              Sign-in is completely optional. Use A7 Music locally on iPhone with zero cloud
-              collection.
+              Sign-in is completely optional. Use A7 Music locally on iPhone, Android, or the Web
+              Player with zero cloud collection.
             </p>
           </div>
 
@@ -119,8 +120,8 @@ interface TocItem {
               Zero Trackers or Sales
             </h2>
             <p class="text-[13px] leading-relaxed text-[#515154] dark:text-[#a1a1aa]">
-              No ad networks, no IDFA, no GPS location, no selling user data, and no AI model
-              training.
+              No ad networks, no IDFA or AAID, no GPS location, no selling user data, and no AI
+              model training.
             </p>
           </div>
 
@@ -183,8 +184,8 @@ interface TocItem {
               This Privacy Policy describes how <strong class="font-semibold text-[#1d1d1f] dark:text-white">A7 Music</strong>
               (&ldquo;A7 Music,&rdquo; &ldquo;we,&rdquo; &ldquo;us,&rdquo; or &ldquo;our&rdquo;)
               collects, accesses, stores, uses, and protects information when you use: (a) the A7
-              Music mobile application for iOS/iPhone; (b) our official website and legal portal
-              hosted at
+              Music mobile applications for iOS (iPhone) and Android; (b) our official browser Web
+              Player and legal portal hosted at
               <a
                 href="https://music.a7guide.click/"
                 class="text-[#0071E3] dark:text-[#2997FF] hover:underline"
@@ -197,7 +198,7 @@ interface TocItem {
               <strong class="font-semibold text-[#1d1d1f] dark:text-white">Independent App Disclaimer:</strong>
               A7 Music is an independent software product developed and maintained independently.
               A7 Music is not affiliated with, endorsed by, sponsored by, or officially connected
-              with Apple Inc., Apple Music, Google LLC, or YouTube.
+              with Apple Inc., Apple Music, Google LLC, Android, or YouTube.
             </p>
           </section>
 
@@ -232,7 +233,8 @@ interface TocItem {
                       offline media references.
                     </td>
                     <td class="py-4 px-4 align-top">
-                      Stored exclusively on your iPhone. Never transmitted to our cloud servers.
+                      Stored exclusively on your device (iPhone, Android, or browser local storage).
+                      Never transmitted to our cloud servers.
                     </td>
                     <td class="py-4 px-4 align-top whitespace-nowrap font-medium text-emerald-700 dark:text-emerald-400">
                       Local Only
@@ -265,11 +267,12 @@ interface TocItem {
                       (Liked Music items, playlists, and subscribed artist channels).
                     </td>
                     <td class="py-4 px-4 align-top">
-                      Read-only import to populate your A7 Music library. We cannot upload, edit,
-                      comment, or delete anything on YouTube.
+                      Optional read-only mobile import to populate your A7 Music library (Web Player
+                      uses basic Google Sign-In + Cloud Firestore sync only). We cannot upload,
+                      edit, comment, or delete anything on YouTube.
                     </td>
                     <td class="py-4 px-4 align-top whitespace-nowrap">
-                      Optional
+                      Optional (Mobile)
                     </td>
                   </tr>
                   <tr>
@@ -313,7 +316,7 @@ interface TocItem {
               A7 Music does <strong class="font-semibold text-[#1d1d1f] dark:text-white">not</strong>
               collect or request precise GPS location, Contacts, Photos, Camera, Microphone audio,
               HealthKit data, SMS/call logs, browser history, or Apple&rsquo;s Identifier for
-              Advertisers (IDFA) / cross-app tracking telemetry.
+              Advertisers (IDFA), Google Advertising ID (AAID), or cross-app tracking telemetry.
             </div>
           </section>
 
@@ -440,14 +443,16 @@ interface TocItem {
             <ul class="list-disc pl-5 space-y-2 text-[15px] leading-[1.65] text-[#515154] dark:text-[#c7c7cf]">
               <li>
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Encryption in Transit &amp; at Rest:</strong>
-                All communications between A7 Music, our HTTPS OAuth bridge, Google APIs, and
-                Firebase Cloud Firestore are encrypted using modern HTTPS/TLS. Cloud Firestore data
-                is encrypted at rest by Google Cloud infrastructure.
+                All communications between A7 Music (iPhone, Android, and Web Player), our HTTPS
+                OAuth bridge, Cloudflare Edge CDN/Workers, Google APIs, and Firebase Cloud Firestore
+                are encrypted using modern HTTPS/TLS. Cloud Firestore data is encrypted at rest by
+                Google Cloud infrastructure.
               </li>
               <li>
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Local Token Protection &amp; Revocation:</strong>
-                OAuth access credentials are stored securely on your device using iOS protected
-                storage mechanisms and are cleared and revoked when you sign out of A7 Music.
+                OAuth access credentials are stored securely on your device using platform-protected
+                storage mechanisms (iOS Keychain, Android secure storage, or browser session
+                controls) and are cleared and revoked when you sign out of A7 Music.
               </li>
               <li>
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Zero-Trust Owner-Only Cloud Rules:</strong>
@@ -459,7 +464,7 @@ interface TocItem {
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Strict OAuth Redirect URI Allowlist:</strong>
                 Google OAuth flows are restricted exclusively to verified redirect endpoints hosted
                 under <code class="px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.08] text-[13px]">music.a7guide.click</code>
-                and our verified iOS app bundle scheme.
+                and our verified iOS and Android application redirect schemes.
               </li>
             </ul>
           </section>
@@ -484,8 +489,8 @@ interface TocItem {
                 </h3>
                 <p class="text-[13.5px] leading-relaxed text-[#515154] dark:text-[#b4b4bd]">
                   Sign out inside A7 Music settings to immediately clear local tokens and disconnect
-                  sync. Uninstalling A7 Music removes all locally stored library files and caches
-                  from your iPhone.
+                  sync. Uninstalling A7 Music (or clearing site storage in your browser for the Web
+                  Player) removes all locally stored library files and caches from your device.
                 </p>
               </div>
 
@@ -543,9 +548,14 @@ interface TocItem {
             <ul class="list-disc pl-5 space-y-2 text-[15px] leading-[1.65] text-[#515154] dark:text-[#c7c7cf]">
               <li>
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Google Cloud / Firebase Infrastructure:</strong>
-                Used strictly for Firebase Authentication, owner-scoped Cloud Firestore metadata
-                storage (if signed in), and Firebase Hosting for
-                <code class="text-[13px]">music.a7guide.click</code>.
+                Used strictly for Firebase Authentication and owner-scoped Cloud Firestore metadata
+                storage (if signed in) shared across your iOS, Android, and Web Player sessions.
+              </li>
+              <li>
+                <strong class="font-semibold text-[#1d1d1f] dark:text-white">Cloudflare Edge Network (Pages &amp; Workers):</strong>
+                Used to host and serve our official website (<code class="text-[13px]">music.a7guide.click</code>),
+                Web Player interface, and stateless music-metadata API routing with global TLS
+                encryption and DDoS protection.
               </li>
               <li>
                 <strong class="font-semibold text-[#1d1d1f] dark:text-white">Legal Obligations:</strong>
@@ -554,6 +564,53 @@ interface TocItem {
                 and systems.
               </li>
             </ul>
+            <div class="liquid-glass-subtle rounded-2xl p-4 sm:p-5 space-y-2.5 text-[13.5px] text-[#515154] dark:text-[#c7c7cf]">
+              <p class="font-semibold text-[#1d1d1f] dark:text-[#f5f5f7]">
+                Authoritative External Policy &amp; Security References
+              </p>
+              <div class="flex flex-wrap gap-x-5 gap-y-2">
+                <a
+                  href="https://developers.google.com/terms/api-data-policy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-medium text-[#0071E3] dark:text-[#2997FF] hover:underline"
+                >
+                  Google API User Data Policy
+                </a>
+                <a
+                  href="https://www.youtube.com/t/terms"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-medium text-[#0071E3] dark:text-[#2997FF] hover:underline"
+                >
+                  YouTube Terms of Service
+                </a>
+                <a
+                  href="https://policies.google.com/privacy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-medium text-[#0071E3] dark:text-[#2997FF] hover:underline"
+                >
+                  Google Privacy Policy
+                </a>
+                <a
+                  href="https://firebase.google.com/support/privacy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-medium text-[#0071E3] dark:text-[#2997FF] hover:underline"
+                >
+                  Firebase Privacy &amp; Security
+                </a>
+                <a
+                  href="https://www.cloudflare.com/privacypolicy/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-medium text-[#0071E3] dark:text-[#2997FF] hover:underline"
+                >
+                  Cloudflare Privacy Policy
+                </a>
+              </div>
+            </div>
           </section>
 
           <!-- 8. Your Privacy Rights -->
@@ -648,7 +705,7 @@ interface TocItem {
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
               We may update this Privacy Policy periodically to reflect technical improvements,
-              Apple App Store or Google API policy updates, or legal requirements. When we make
+              Apple App Store, Google Play, or Google API policy updates, or legal requirements. When we make
               material changes, we will update the &ldquo;Last Updated&rdquo; date at the top of
               this page and publish the revised policy at
               <a

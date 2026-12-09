@@ -9,8 +9,9 @@ use tokio::sync::{broadcast, Semaphore};
 
 use crate::channel_engine::{
     browse_youtube_channel_deep, classify_youtube_channel, merge_and_disambiguate_channels,
-    normalize_channel_text, parse_playlist_node, parse_video_node, pick_best_exact_channel,
-    strict_channel_track_score, strict_track_belongs_to_channel, upgrade_yt_avatar,
+    normalize_channel_text, normalize_https_url, parse_playlist_node, parse_video_node,
+    pick_best_exact_channel, strict_channel_track_score, strict_track_belongs_to_channel,
+    upgrade_yt_avatar,
 };
 use crate::collection_engine::{
     browse_youtube_playlist, canonical_release_key, dedupe_artist_releases,
@@ -21,10 +22,12 @@ use crate::color_engine::derive_palette;
 use crate::cover_engine::CoverEngine;
 use crate::models::{
     AlbumDetailResponse, AlbumResult, ArtistProfileResponse, ArtistResult, PlaylistDetailResponse,
-    PlaylistResult, StructuredSearchResponse, TopResultItem, Track,
+    PlaylistResult, SearchSuggestEntity, SearchSuggestResponse, StructuredSearchResponse,
+    TopResultItem, Track,
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(600);
+const SUGGEST_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHE_ENTRIES: usize = 400;
 const MAX_CONCURRENT_SEARCHES: usize = 24;
 const YT_CHANNEL_SEARCH_PARAMS: &str = "EgIQAg==";
@@ -33,10 +36,12 @@ pub struct SearchEngine {
     http: Client,
     covers: Arc<CoverEngine>,
     structured_cache: DashMap<String, (Instant, StructuredSearchResponse)>,
+    suggest_cache: DashMap<String, (Instant, SearchSuggestResponse)>,
     artist_cache: DashMap<String, (Instant, ArtistProfileResponse)>,
     album_cache: DashMap<String, (Instant, AlbumDetailResponse)>,
     playlist_cache: DashMap<String, (Instant, PlaylistDetailResponse)>,
     in_flight_structured: DashMap<String, broadcast::Sender<StructuredSearchResponse>>,
+    in_flight_suggest: DashMap<String, broadcast::Sender<SearchSuggestResponse>>,
     in_flight_artist: DashMap<String, broadcast::Sender<ArtistProfileResponse>>,
     in_flight_album: DashMap<String, broadcast::Sender<AlbumDetailResponse>>,
     in_flight_playlist: DashMap<String, broadcast::Sender<PlaylistDetailResponse>>,
@@ -49,10 +54,12 @@ impl SearchEngine {
             http,
             covers,
             structured_cache: DashMap::with_capacity(128),
+            suggest_cache: DashMap::with_capacity(256),
             artist_cache: DashMap::with_capacity(64),
             album_cache: DashMap::with_capacity(64),
             playlist_cache: DashMap::with_capacity(64),
             in_flight_structured: DashMap::new(),
+            in_flight_suggest: DashMap::new(),
             in_flight_artist: DashMap::new(),
             in_flight_album: DashMap::new(),
             in_flight_playlist: DashMap::new(),
@@ -62,9 +69,149 @@ impl SearchEngine {
 
     pub fn cache_len(&self) -> usize {
         self.structured_cache.len()
+            + self.suggest_cache.len()
             + self.artist_cache.len()
             + self.album_cache.len()
             + self.playlist_cache.len()
+    }
+
+    pub fn evict_expired(&self) {
+        self.structured_cache
+            .retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+        self.suggest_cache
+            .retain(|_, (ts, _)| ts.elapsed() < SUGGEST_CACHE_TTL);
+        self.artist_cache
+            .retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+        self.album_cache
+            .retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+        self.playlist_cache
+            .retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+    }
+
+    pub async fn suggest_search(&self, raw_query: &str) -> SearchSuggestResponse {
+        let started = Instant::now();
+        let trimmed = raw_query.trim();
+        let key = trimmed.to_lowercase();
+        if key.is_empty() {
+            return SearchSuggestResponse {
+                engine: "a7-rust-axum/2.3".to_string(),
+                query: String::new(),
+                cached: true,
+                latency_ms: 0,
+                queries: Vec::new(),
+                items: Vec::new(),
+            };
+        }
+
+        if let Some(entry) = self.suggest_cache.get(&key) {
+            let (ts, data) = entry.value();
+            if ts.elapsed() < SUGGEST_CACHE_TTL {
+                let mut hit = data.clone();
+                hit.cached = true;
+                hit.latency_ms = started.elapsed().as_millis() as u64;
+                return hit;
+            }
+        }
+
+        if let Some(tx) = self.in_flight_suggest.get(&key) {
+            let mut rx = tx.subscribe();
+            drop(tx);
+            if let Ok(mut hit) = rx.recv().await {
+                hit.cached = true;
+                hit.latency_ms = started.elapsed().as_millis() as u64;
+                return hit;
+            }
+        }
+
+        let (tx, _) = broadcast::channel(16);
+        self.in_flight_suggest.insert(key.clone(), tx.clone());
+
+        let result = self.run_suggest_search(trimmed, started).await;
+        let _ = tx.send(result.clone());
+        self.in_flight_suggest.remove(&key);
+
+        if self.suggest_cache.len() >= MAX_CACHE_ENTRIES {
+            self.suggest_cache
+                .retain(|_, (ts, _)| ts.elapsed() < SUGGEST_CACHE_TTL);
+        }
+        self.suggest_cache
+            .insert(key, (Instant::now(), result.clone()));
+        result
+    }
+
+    async fn run_suggest_search(&self, query: &str, started: Instant) -> SearchSuggestResponse {
+        let _permit = self.limit.acquire().await;
+        let q_clean = query.trim().trim_start_matches('@');
+        let (queries, deezer_artists, itunes_entities) = tokio::join!(
+            self.fetch_youtube_autocomplete(q_clean),
+            self.fetch_deezer_artists(q_clean, 4),
+            self.fetch_itunes_suggest_entities(q_clean),
+        );
+
+        let artist_entities: Vec<SearchSuggestEntity> = deezer_artists
+            .into_iter()
+            .map(|a| SearchSuggestEntity {
+                kind: "artist".to_string(),
+                id: a.id,
+                title: a.name.clone(),
+                subtitle: "Artist".to_string(),
+                image: a.avatar,
+                artist: a.name,
+                album: None,
+                explicit: None,
+                collection_id: None,
+                track: None,
+            })
+            .collect();
+
+        // Interleave top artist -> top 2 songs -> next artist -> remaining songs & albums (Apple Music feel)
+        let mut items: Vec<SearchSuggestEntity> = Vec::with_capacity(9);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut a_iter = artist_entities.into_iter();
+        let mut e_iter = itunes_entities.into_iter();
+
+        if let Some(first_artist) = a_iter.next() {
+            if seen.insert(format!("artist:{}", normalize_text(&first_artist.title))) {
+                items.push(first_artist);
+            }
+        }
+        for _ in 0..2 {
+            if let Some(ent) = e_iter.next() {
+                if seen.insert(format!("{}:{}:{}", ent.kind, normalize_text(&ent.title), normalize_text(&ent.artist))) {
+                    items.push(ent);
+                }
+            }
+        }
+        if let Some(second_artist) = a_iter.next() {
+            if seen.insert(format!("artist:{}", normalize_text(&second_artist.title))) {
+                items.push(second_artist);
+            }
+        }
+        for ent in e_iter {
+            if items.len() >= 8 {
+                break;
+            }
+            if seen.insert(format!("{}:{}:{}", ent.kind, normalize_text(&ent.title), normalize_text(&ent.artist))) {
+                items.push(ent);
+            }
+        }
+        for art in a_iter {
+            if items.len() >= 9 {
+                break;
+            }
+            if seen.insert(format!("artist:{}", normalize_text(&art.title))) {
+                items.push(art);
+            }
+        }
+
+        SearchSuggestResponse {
+            engine: "a7-rust-axum/2.3".to_string(),
+            query: query.to_string(),
+            cached: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            queries,
+            items,
+        }
     }
 
     pub async fn search_structured(&self, raw_query: &str) -> StructuredSearchResponse {
@@ -117,11 +264,14 @@ impl SearchEngine {
         let _permit = self.limit.acquire().await;
 
         let q_clean = query.trim().trim_start_matches('@');
-        let (yt_raw, yt_channels, catalog_artists, catalog_albums) = tokio::join!(
+        let (yt_raw, yt_channels, catalog_artists, catalog_albums, ytm_albums, deezer_artists, shorts) = tokio::join!(
             self.fetch_youtube_entities(query, None),
             self.fetch_youtube_channels(query),
             self.fetch_catalog_artists(q_clean),
             self.fetch_catalog_albums(q_clean),
+            self.fetch_ytmusic_albums(q_clean, 16),
+            self.fetch_deezer_artists(q_clean, 8),
+            self.fetch_youtube_shorts(query),
         );
 
         let (mut yt_inline_artists, yt_playlists, mut yt_songs, mut yt_videos) = yt_raw;
@@ -129,8 +279,9 @@ impl SearchEngine {
 
         self.covers.enrich_tracks(&mut yt_songs, 850).await;
 
-        let artists =
+        let mut artists =
             merge_and_disambiguate_channels(query, yt_inline_artists, &catalog_artists);
+        merge_deezer_portraits(&mut artists, deezer_artists);
 
         annotate_tracks_with_channels(&mut yt_songs, &artists);
         annotate_tracks_with_channels(&mut yt_videos, &artists);
@@ -142,33 +293,37 @@ impl SearchEngine {
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let mut albums = catalog_albums;
+        let mut albums = merge_search_albums(catalog_albums, ytm_albums);
         albums.sort_by(|a, b| {
-            let sa = name_similarity(&normalize_text(&a.title), &q_norm)
-                .max(name_similarity(&normalize_text(&a.artist), &q_norm) * 0.9);
-            let sb = name_similarity(&normalize_text(&b.title), &q_norm)
-                .max(name_similarity(&normalize_text(&b.artist), &q_norm) * 0.9);
+            let sa = score_album_relevance(a, &q_norm, &artists, &yt_songs);
+            let sb = score_album_relevance(b, &q_norm, &artists, &yt_songs);
             sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         });
-        albums.truncate(12);
+        albums.truncate(20);
 
         let mut playlists = yt_playlists;
         playlists.truncate(8);
 
-        let top_result = compute_top_result(query, &artists, &albums, &yt_songs);
+        let top_results = build_top_results_grid(query, &artists, &albums, &yt_songs);
+        let top_result = top_results
+            .first()
+            .cloned()
+            .or_else(|| compute_top_result(query, &artists, &albums, &yt_songs));
         self.covers.enrich_tracks(&mut yt_videos, 450).await;
 
         StructuredSearchResponse {
-            engine: "a7-rust-axum/2.1".to_string(),
+            engine: "a7-rust-axum/2.3".to_string(),
             query: query.to_string(),
             cached: false,
             latency_ms: started.elapsed().as_millis() as u64,
             top_result,
+            top_results,
             artists,
             albums,
             playlists,
             songs: yt_songs,
             videos: yt_videos,
+            shorts,
         }
     }
 
@@ -320,13 +475,17 @@ impl SearchEngine {
             || classification.verification_tier == "topic_artist";
 
         // Prevent homonym OACs (e.g. @KHALEDPXXRGVNG) from absorbing the primary OAC's (@ChebKhaledOfficielMusic) `- Topic` or iTunes catalog
-        let is_primary_artist_for_name = is_official_artist_tier
-            && match (&resolved_channel_id, &top_homonym_cid) {
-                (Some(rc), Some(tc)) => rc == tc,
-                _ => true,
-            };
+        let is_not_secondary_homonym = match (&resolved_channel_id, &top_homonym_cid) {
+            (Some(rc), Some(tc)) => rc == tc,
+            _ => true,
+        };
+        let is_primary_artist_for_name = is_not_secondary_homonym
+            && !classification.is_studio_or_label
+            && (is_official_artist_tier
+                || classification.verified
+                || resolved_channel_id.is_none());
 
-        let allow_topic_supplement = is_primary_artist_for_name;
+        let allow_topic_supplement = is_official_artist_tier && is_not_secondary_homonym;
 
         let (_, _, song_candidates, video_candidates) = yt_songs_raw;
         let mut combined_songs: Vec<Track> = Vec::new();
@@ -394,20 +553,46 @@ impl SearchEngine {
         }
         self.covers.enrich_tracks(&mut music_videos, 500).await;
 
-        // Attach iTunes studio discography ONLY for primary official artists (never studios or fan channels!)
+        // Attach full studio discography (iTunes + YouTube Music supplement) for primary artists (never studios or secondary homonyms!)
         let (itunes_artist_id, genre_opt, raw_releases) = if is_primary_artist_for_name {
-            self.fetch_exact_artist_discography(&final_name).await
+            let (itunes_discog, ytm_artist_albums) = tokio::join!(
+                self.fetch_exact_artist_discography(&final_name, Some(artist_name)),
+                self.fetch_ytmusic_albums(&final_name, 18),
+            );
+            let (aid, genre, mut rels) = itunes_discog;
+            let aliases = build_artist_catalog_aliases(&final_name, Some(artist_name));
+            for ytm_alb in ytm_artist_albums {
+                if artist_matches_aliases(&ytm_alb.artist, &aliases) {
+                    rels.push(ytm_alb);
+                }
+            }
+            (aid, genre, rels)
         } else {
             (None, None, Vec::new())
         };
         let all_releases = dedupe_artist_releases(raw_releases);
 
         let latest_release = all_releases.first().cloned();
-        let albums: Vec<AlbumResult> = all_releases
+        let all_full_albums: Vec<AlbumResult> = all_releases
             .iter()
             .filter(|a| a.kind.as_deref() == Some("album"))
             .cloned()
             .collect();
+        let live_albums: Vec<AlbumResult> = all_full_albums
+            .iter()
+            .filter(|a| is_live_album_title(&a.title))
+            .cloned()
+            .collect();
+        let studio_albums: Vec<AlbumResult> = all_full_albums
+            .iter()
+            .filter(|a| !is_live_album_title(&a.title))
+            .cloned()
+            .collect();
+        let albums: Vec<AlbumResult> = if studio_albums.is_empty() {
+            all_full_albums
+        } else {
+            studio_albums
+        };
         let singles: Vec<AlbumResult> = all_releases
             .iter()
             .filter(|a| a.kind.as_deref() != Some("album"))
@@ -477,6 +662,7 @@ impl SearchEngine {
             essential_albums,
             albums,
             singles,
+            live_albums,
             appears_on: Vec::new(),
             music_videos,
             playlists,
@@ -540,19 +726,104 @@ impl SearchEngine {
         collection_id: Option<&str>,
     ) -> AlbumDetailResponse {
         let _permit = self.limit.acquire().await;
+        let clean_cid = collection_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+        // Fast-path: Native YouTube Music MPREb_ album browse (instant exact playable tracks + HD cover!)
+        if let Some(mpreb) = clean_cid.filter(|id| id.starts_with("MPREb_")) {
+            let (ytm_opt, artist_discog_res) = tokio::join!(
+                self.browse_ytmusic_album(mpreb, title, artist),
+                self.fetch_exact_artist_discography(artist, None),
+            );
+            if let Some((ytm_album, ytm_tracks)) = ytm_opt {
+                if !ytm_tracks.is_empty() {
+                    let current_canon = canonical_release_key(&ytm_album.title);
+                    let (_, _, raw_more) = artist_discog_res;
+                    let more_by_artist: Vec<AlbumResult> = dedupe_artist_releases(raw_more)
+                        .into_iter()
+                        .filter(|a| {
+                            a.collection_id.as_deref() != Some(mpreb)
+                                && canonical_release_key(&a.title) != current_canon
+                        })
+                        .take(10)
+                        .collect();
+                    let total_sec: u32 = ytm_tracks.iter().map(|t| t.duration_sec).sum();
+                    return AlbumDetailResponse {
+                        engine: "a7-rust-axum/2.3".to_string(),
+                        album: ytm_album,
+                        total_duration_label: format_full_duration_label(total_sec),
+                        tracks: ytm_tracks,
+                        music_videos: Vec::new(),
+                        more_by_artist,
+                        cached: false,
+                    };
+                }
+            }
+        }
+
         let yt_audio_query = format!("{artist} {title} official audio");
         let yt_mv_query = format!("{artist} {title} official music video");
 
         let (catalog_res, yt_audio_res, yt_mv_res, artist_discog_res) = tokio::join!(
-            self.fetch_album_catalog_tracks(title, artist, collection_id),
+            self.fetch_album_catalog_tracks(title, artist, clean_cid),
             self.fetch_youtube_entities(&yt_audio_query, None),
             self.fetch_youtube_entities(&yt_mv_query, None),
-            self.fetch_exact_artist_discography(artist),
+            self.fetch_exact_artist_discography(artist, None),
         );
 
         let (album_meta, catalog_tracks) = catalog_res;
         let (_, _, mut yt_songs, yt_audio_vids) = yt_audio_res;
         let (_, _, mv_songs, mv_videos) = yt_mv_res;
+
+        // If iTunes has no tracklist for this regional/indie album, try resolving directly from YouTube Music MPREb_!
+        if catalog_tracks.is_empty() && !title.trim().is_empty() {
+            let ytm_q = if artist.trim().is_empty() {
+                title.to_string()
+            } else {
+                format!("{artist} {title}")
+            };
+            let ytm_hits = self.fetch_ytmusic_albums(&ytm_q, 6).await;
+            let norm_t = normalize_text(title);
+            let norm_a = normalize_text(artist);
+            let best_mpreb = ytm_hits
+                .into_iter()
+                .filter(|a| {
+                    a.collection_id
+                        .as_deref()
+                        .map(|id| id.starts_with("MPREb_"))
+                        .unwrap_or(false)
+                })
+                .find(|a| {
+                    name_similarity(&normalize_text(&a.title), &norm_t) >= 0.72
+                        && (norm_a.is_empty()
+                            || name_similarity(&normalize_text(&a.artist), &norm_a) >= 0.55)
+                })
+                .and_then(|a| a.collection_id);
+            if let Some(mpreb) = best_mpreb {
+                if let Some((ytm_album, ytm_tracks)) =
+                    self.browse_ytmusic_album(&mpreb, title, artist).await
+                {
+                    if !ytm_tracks.is_empty() {
+                        let current_canon = canonical_release_key(&ytm_album.title);
+                        let (_, _, raw_more) = artist_discog_res;
+                        let more_by_artist: Vec<AlbumResult> = dedupe_artist_releases(raw_more)
+                            .into_iter()
+                            .filter(|a| canonical_release_key(&a.title) != current_canon)
+                            .take(10)
+                            .collect();
+                        let total_sec: u32 = ytm_tracks.iter().map(|t| t.duration_sec).sum();
+                        return AlbumDetailResponse {
+                            engine: "a7-rust-axum/2.3".to_string(),
+                            album: ytm_album,
+                            total_duration_label: format_full_duration_label(total_sec),
+                            tracks: ytm_tracks,
+                            music_videos: Vec::new(),
+                            more_by_artist,
+                            cached: false,
+                        };
+                    }
+                }
+            }
+        }
 
         let cover = album_meta
             .as_ref()
@@ -641,6 +912,15 @@ impl SearchEngine {
             }
         }
 
+        let resolved_album_cid = album_meta
+            .as_ref()
+            .and_then(|a| a.collection_id.clone())
+            .or_else(|| clean_cid.map(|s| s.to_string()));
+        let resolved_album_kind = album_meta
+            .as_ref()
+            .and_then(|a| a.kind.clone())
+            .unwrap_or_else(|| "album".to_string());
+
         let mut final_tracks: Vec<Track> = Vec::new();
         for (idx, opt_yt) in resolved_pairs {
             if let Some(mut tr) = opt_yt {
@@ -648,6 +928,8 @@ impl SearchEngine {
                 tr.title = meta.title.clone();
                 tr.artist = meta.artist.clone();
                 tr.album = Some(resolved_album_title.clone());
+                tr.album_id = resolved_album_cid.clone();
+                tr.release_kind = Some(resolved_album_kind.clone());
                 if !cover.is_empty() {
                     tr.thumbnail = cover.clone();
                     tr.is_square_art = Some(true);
@@ -669,6 +951,8 @@ impl SearchEngine {
                 .enumerate()
                 .map(|(idx, mut tr)| {
                     tr.album = Some(resolved_album_title.clone());
+                    tr.album_id = resolved_album_cid.clone();
+                    tr.release_kind = Some(resolved_album_kind.clone());
                     if !cover.is_empty() && tr.artwork_source.as_deref() != Some("studio") {
                         tr.thumbnail = cover.clone();
                         tr.is_square_art = Some(true);
@@ -700,6 +984,8 @@ impl SearchEngine {
         for mv in &mut music_videos {
             mv.category = "video".to_string();
             mv.album = Some(resolved_album_title.clone());
+            mv.album_id = resolved_album_cid.clone();
+            mv.release_kind = Some(resolved_album_kind.clone());
         }
 
         let current_canon = canonical_release_key(&resolved_album_title);
@@ -785,6 +1071,383 @@ impl SearchEngine {
         }
         self.playlist_cache.insert(key, (Instant::now(), result.clone()));
         result
+    }
+
+    async fn fetch_youtube_autocomplete(&self, query: &str) -> Vec<String> {
+        let encoded = url_encode(query);
+        let url = format!(
+            "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={encoded}"
+        );
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(arr) = json.get(1).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = s.trim();
+                    if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                        out.push(clean.to_string());
+                        if out.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    async fn fetch_deezer_artists(&self, query: &str, limit: usize) -> Vec<ArtistResult> {
+        let encoded = url_encode(query);
+        let url = format!("https://api.deezer.com/search/artist?q={encoded}&limit={limit}");
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_millis(1300))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in json
+            .get("data")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let avatar = item
+                .get("picture_big")
+                .or_else(|| item.get("picture_xl"))
+                .or_else(|| item.get("picture_medium"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if avatar.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|n| format!("dz-{n}"))
+                .unwrap_or_else(|| format!("dz-{}", slugify(name)));
+            let fans = item.get("nb_fan").and_then(|v| v.as_u64()).unwrap_or(0);
+            let sub_label = if fans >= 1_000_000 {
+                Some(format!("{:.1}M fans", fans as f64 / 1_000_000.0))
+            } else if fans >= 1_000 {
+                Some(format!("{}K fans", fans / 1_000))
+            } else {
+                None
+            };
+            out.push(ArtistResult {
+                id,
+                name: name.trim().to_string(),
+                channel_id: None,
+                channel_name: Some(name.trim().to_string()),
+                channel_handle: None,
+                itunes_artist_id: None,
+                avatar,
+                verified: fans >= 5_000,
+                channel_kind: "verified_artist".to_string(),
+                verification_tier: Some(if fans >= 5_000 {
+                    "official_artist".to_string()
+                } else {
+                    "verified_channel".to_string()
+                }),
+                is_studio_or_label: Some(false),
+                channel_type_label: Some("Artist".to_string()),
+                genre: "Music".to_string(),
+                subtitle: "Artist".to_string(),
+                subscriber_label: sub_label,
+                bio: None,
+                score: 0.78,
+                palette: derive_palette(name, "search"),
+            });
+        }
+        out
+    }
+
+    async fn fetch_itunes_suggest_entities(&self, query: &str) -> Vec<SearchSuggestEntity> {
+        let encoded = url_encode(query);
+        let url = format!(
+            "https://itunes.apple.com/search?term={encoded}&media=music&entity=song,album&limit=10"
+        );
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_millis(1400))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in json
+            .get("results")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let wrapper = item
+                .get("wrapperType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let artist = item
+                .get("artistName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let art = item
+                .get("artworkUrl100")
+                .and_then(|v| v.as_str())
+                .map(|u| u.replace("100x100bb", "600x600bb"))
+                .unwrap_or_default();
+            if artist.is_empty() || art.is_empty() {
+                continue;
+            }
+            if wrapper == "track" {
+                let Some(title) = item.get("trackName").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let tid = item
+                    .get("trackId")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| format!("it-song-{n}"))
+                    .unwrap_or_else(|| format!("it-song-{}", slugify(title)));
+                let album = item
+                    .get("collectionName")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string());
+                let explicit = item
+                    .get("trackExplicitness")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("explicit"));
+                out.push(SearchSuggestEntity {
+                    kind: "song".to_string(),
+                    id: tid,
+                    title: title.trim().to_string(),
+                    subtitle: format!("Song · {artist}"),
+                    image: art,
+                    artist: artist.to_string(),
+                    album,
+                    explicit,
+                    collection_id: item
+                        .get("collectionId")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.to_string()),
+                    track: None,
+                });
+            } else if wrapper == "collection" {
+                let Some(title) = item.get("collectionName").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let cid = item
+                    .get("collectionId")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string());
+                let explicit = item
+                    .get("collectionExplicitness")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("explicit"));
+                out.push(SearchSuggestEntity {
+                    kind: "album".to_string(),
+                    id: cid
+                        .as_ref()
+                        .map(|c| format!("alb-{c}"))
+                        .unwrap_or_else(|| format!("alb-{}", slugify(title))),
+                    title: title.trim().to_string(),
+                    subtitle: format!("Album · {artist}"),
+                    image: art,
+                    artist: artist.to_string(),
+                    album: Some(title.trim().to_string()),
+                    explicit,
+                    collection_id: cid,
+                    track: None,
+                });
+            }
+        }
+        out
+    }
+
+    async fn fetch_youtube_shorts(&self, query: &str) -> Vec<Track> {
+        let payload = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": format!("{} music shorts", query.trim())
+        });
+        let Ok(resp) = self
+            .http
+            .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .timeout(Duration::from_millis(3200))
+            .json(&payload)
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        let Ok(root) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut shorts = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&Value> = vec![&root];
+
+        while let Some(node) = stack.pop() {
+            if shorts.len() >= 10 {
+                break;
+            }
+            if let Some(arr) = node.as_array() {
+                for item in arr.iter().rev() {
+                    stack.push(item);
+                }
+                continue;
+            }
+            let Some(map) = node.as_object() else {
+                continue;
+            };
+
+            if let Some(lockup) = map.get("shortsLockupViewModel") {
+                if let Some(vid) = lockup
+                    .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+                    .and_then(|v| v.as_str())
+                {
+                    if vid.len() == 11 && seen.insert(vid.to_string()) {
+                        let title = lockup
+                            .pointer("/overlayMetadata/primaryText/content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Short Extract")
+                            .trim()
+                            .to_string();
+                        let views = lockup
+                            .pointer("/overlayMetadata/secondaryText/content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("YouTube Short")
+                            .trim()
+                            .to_string();
+                        let thumb = lockup
+                            .pointer("/thumbnailViewModel/image/sources/0/url")
+                            .or_else(|| {
+                                lockup.pointer(
+                                    "/onTap/innertubeCommand/reelWatchEndpoint/thumbnail/thumbnails/0/url",
+                                )
+                            })
+                            .and_then(|v| v.as_str())
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{vid}/frame0.jpg"));
+                        shorts.push(Track {
+                            id: format!("short-{vid}"),
+                            video_id: vid.to_string(),
+                            title: title.clone(),
+                            artist: views,
+                            channel_id: None,
+                            album: None,
+                            album_id: None,
+                            release_kind: Some("standalone".to_string()),
+                            release_year: None,
+                            thumbnail: thumb,
+                            duration_sec: 45,
+                            duration_label: "Short".to_string(),
+                            category: "short".to_string(),
+                            bpm: None,
+                            is_official: false,
+                            artwork_source: Some("hd_video".to_string()),
+                            is_square_art: Some(false),
+                            source_kind: Some("official_video".to_string()),
+                            track_number: None,
+                            explicit: None,
+                            channel_verified: None,
+                            channel_kind: None,
+                            palette: derive_palette(&title, "video"),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if let Some(reel) = map.get("reelItemRenderer") {
+                if let Some(vid) = reel.get("videoId").and_then(|v| v.as_str()) {
+                    if vid.len() == 11 && seen.insert(vid.to_string()) {
+                        let title = reel
+                            .pointer("/headline/simpleText")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Short Extract")
+                            .trim()
+                            .to_string();
+                        let views = reel
+                            .pointer("/viewCountText/simpleText")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("YouTube Short")
+                            .trim()
+                            .to_string();
+                        let thumb = reel
+                            .pointer("/thumbnail/thumbnails/0/url")
+                            .and_then(|v| v.as_str())
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{vid}/frame0.jpg"));
+                        shorts.push(Track {
+                            id: format!("short-{vid}"),
+                            video_id: vid.to_string(),
+                            title: title.clone(),
+                            artist: views,
+                            channel_id: None,
+                            album: None,
+                            album_id: None,
+                            release_kind: Some("standalone".to_string()),
+                            release_year: None,
+                            thumbnail: thumb,
+                            duration_sec: 45,
+                            duration_label: "Short".to_string(),
+                            category: "short".to_string(),
+                            bpm: None,
+                            is_official: false,
+                            artwork_source: Some("hd_video".to_string()),
+                            is_square_art: Some(false),
+                            source_kind: Some("official_video".to_string()),
+                            track_number: None,
+                            explicit: None,
+                            channel_verified: None,
+                            channel_kind: None,
+                            palette: derive_palette(&title, "video"),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            for val in map.values() {
+                if val.is_object() || val.is_array() {
+                    stack.push(val);
+                }
+            }
+        }
+        shorts
     }
 
     async fn fetch_youtube_channels(&self, query: &str) -> Vec<ArtistResult> {
@@ -885,152 +1548,210 @@ impl SearchEngine {
     async fn fetch_exact_artist_discography(
         &self,
         artist_name: &str,
+        requested_alias: Option<&str>,
     ) -> (Option<String>, Option<String>, Vec<AlbumResult>) {
-        let encoded = url_encode(artist_name);
-        let search_url = format!(
-            "https://itunes.apple.com/search?term={encoded}&media=music&entity=musicArtist&limit=8"
-        );
-        let Ok(resp) = self
-            .http
-            .get(&search_url)
-            .timeout(Duration::from_millis(1400))
-            .send()
-            .await
-        else {
+        let aliases = build_artist_catalog_aliases(artist_name, requested_alias);
+        if aliases.is_empty() {
             return (None, None, Vec::new());
-        };
-        let Ok(json) = resp.json::<Value>().await else {
-            return (None, None, Vec::new());
-        };
-        let norm_target = normalize_text(artist_name);
-        let exact_artist = json
-            .get("results")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter().find(|r| {
-                    r.get("artistName")
-                        .and_then(|v| v.as_str())
-                        .map(|n| normalize_text(n) == norm_target)
-                        .unwrap_or(false)
-                })
+        }
+        let alias_norms: Vec<String> = aliases.iter().map(|a| normalize_text(a)).collect();
+        let norm_primary = normalize_text(artist_name);
+
+        // Query iTunes musicArtist across all clean aliases in parallel (e.g. "Cheb Khaled" + "Khaled", "Soolking Officiel" + "Soolking")
+        let mut search_set = tokio::task::JoinSet::new();
+        for (order, alias) in aliases.iter().cloned().enumerate() {
+            let http = self.http.clone();
+            search_set.spawn(async move {
+                let encoded = url_encode(&alias);
+                let url = format!(
+                    "https://itunes.apple.com/search?term={encoded}&media=music&entity=musicArtist&limit=10"
+                );
+                let Ok(resp) = http.get(&url).timeout(Duration::from_millis(1600)).send().await else {
+                    return (order, Vec::new());
+                };
+                let Ok(json) = resp.json::<Value>().await else {
+                    return (order, Vec::new());
+                };
+                let mut found: Vec<(String, String, String)> = Vec::new();
+                for item in json
+                    .get("results")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if let (Some(n), Some(aid)) = (
+                        item.get("artistName").and_then(|v| v.as_str()),
+                        item.get("artistId").and_then(|v| v.as_u64()),
+                    ) {
+                        let genre = item
+                            .get("primaryGenreName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Music")
+                            .to_string();
+                        found.push((n.trim().to_string(), aid.to_string(), genre));
+                    }
+                }
+                (order, found)
             });
+        }
 
-        let Some(artist_obj) = exact_artist else {
+        let mut ordered_lists: Vec<(usize, Vec<(String, String, String)>)> = Vec::new();
+        while let Some(Ok(item)) = search_set.join_next().await {
+            ordered_lists.push(item);
+        }
+        ordered_lists.sort_by_key(|(ord, _)| *ord);
+
+        let mut exact_candidates: Vec<(String, String, String)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (_, list) in ordered_lists {
+            for (cand_name, cand_id, cand_genre) in list {
+                if seen_ids.contains(&cand_id) {
+                    continue;
+                }
+                let c_norm = normalize_text(&cand_name);
+                if alias_norms.iter().any(|an| an == &c_norm) || c_norm == norm_primary {
+                    seen_ids.insert(cand_id.clone());
+                    exact_candidates.push((cand_name, cand_id, cand_genre));
+                }
+            }
+        }
+
+        if exact_candidates.is_empty() {
             return (None, None, Vec::new());
-        };
+        }
 
-        let artist_id = artist_obj
-            .get("artistId")
-            .and_then(|v| v.as_u64())
-            .map(|id| id.to_string());
-        let genre = artist_obj
-            .get("primaryGenreName")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let primary_id = exact_candidates[0].1.clone();
+        let primary_genre = exact_candidates[0].2.clone();
+        let primary_genre_norm = normalize_text(&primary_genre);
 
-        let Some(aid) = artist_id.as_deref() else {
-            return (None, genre, Vec::new());
-        };
-
-        let lookup_url =
-            format!("https://itunes.apple.com/lookup?id={aid}&entity=album&limit=100");
-        let Ok(lresp) = self
-            .http
-            .get(&lookup_url)
-            .timeout(Duration::from_millis(1800))
-            .send()
-            .await
-        else {
-            return (artist_id, genre, Vec::new());
-        };
-        let Ok(ljson) = lresp.json::<Value>().await else {
-            return (artist_id, genre, Vec::new());
-        };
+        // Fetch top 2 matching iTunes artist profiles (limit=200 each) to capture complete career discography
+        let target_cands: Vec<(String, String, String)> = exact_candidates.into_iter().take(2).collect();
+        let mut lookup_set = tokio::task::JoinSet::new();
+        for (idx, (cand_name, aid, cand_genre)) in target_cands.into_iter().enumerate() {
+            let http = self.http.clone();
+            lookup_set.spawn(async move {
+                let lookup_url = format!(
+                    "https://itunes.apple.com/lookup?id={}&entity=album&limit=200",
+                    url_encode(&aid)
+                );
+                let Ok(lresp) = http.get(&lookup_url).timeout(Duration::from_millis(2200)).send().await else {
+                    return (idx, cand_name, cand_genre, None);
+                };
+                let json = lresp.json::<Value>().await.ok();
+                (idx, cand_name, cand_genre, json)
+            });
+        }
 
         let mut releases: Vec<(String, AlbumResult)> = Vec::new();
+        let mut seen_cids: HashSet<String> = HashSet::new();
         let mut seen_titles: HashSet<String> = HashSet::new();
 
-        for item in ljson
-            .get("results")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
-            if item.get("wrapperType").and_then(|v| v.as_str()) != Some("collection") {
-                continue;
-            }
-            let Some(title) = item.get("collectionName").and_then(|v| v.as_str()) else {
+        while let Some(Ok((idx, cand_name, cand_genre, json_opt))) = lookup_set.join_next().await {
+            let Some(ljson) = json_opt else {
                 continue;
             };
-            let Some(art) = item.get("artistName").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(art_url) = item.get("artworkUrl100").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !seen_titles.insert(normalize_text(title)) {
-                continue;
+            // Guard against merging unrelated homonym genres on secondary alias ID
+            let cand_genre_norm = normalize_text(&cand_genre);
+            if idx > 0 && !primary_genre_norm.is_empty() && !cand_genre_norm.is_empty() && cand_genre_norm != primary_genre_norm {
+                let shares_word = primary_genre_norm
+                    .split_whitespace()
+                    .any(|w| w.len() >= 3 && cand_genre_norm.contains(w));
+                if !shares_word && normalize_text(&cand_name) != norm_primary {
+                    continue;
+                }
             }
 
-            let raw_date = item
-                .get("releaseDate")
-                .and_then(|v| v.as_str())
-                .unwrap_or("2020-01-01");
-            let year = raw_date.get(0..4).unwrap_or("2025").to_string();
-            let track_count = item.get("trackCount").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            let title_l = title.to_lowercase();
-            let kind = if title_l.ends_with("- single") || track_count <= 3 {
-                "single"
-            } else if title_l.ends_with("- ep") || track_count <= 6 {
-                "ep"
-            } else {
-                "album"
-            };
-            let cid = item
-                .get("collectionId")
-                .and_then(|v| v.as_u64())
-                .map(|v| v.to_string());
+            for item in ljson
+                .get("results")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if item.get("wrapperType").and_then(|v| v.as_str()) != Some("collection") {
+                    continue;
+                }
+                let Some(title) = item.get("collectionName").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(art) = item.get("artistName").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(art_url) = item.get("artworkUrl100").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let clean_title = title.trim();
+                if clean_title.is_empty() || is_catalog_knockoff(clean_title) {
+                    continue;
+                }
+                let cid = item
+                    .get("collectionId")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string());
+                if let Some(ref c) = cid {
+                    if !seen_cids.insert(c.clone()) {
+                        continue;
+                    }
+                }
+                if !seen_titles.insert(normalize_text(clean_title)) {
+                    continue;
+                }
 
-            releases.push((
-                raw_date.to_string(),
-                AlbumResult {
-                    id: cid
-                        .as_ref()
-                        .map(|c| format!("alb-{c}"))
-                        .unwrap_or_else(|| format!("alb-{}", slugify(title))),
-                    collection_id: cid,
-                    title: title.trim().to_string(),
-                    artist: art.trim().to_string(),
-                    cover: art_url.replace("100x100bb", "600x600bb"),
-                    year,
-                    release_date: format_long_release_date(Some(raw_date))
-                        .or_else(|| Some(raw_date.get(0..10).unwrap_or(raw_date).to_string())),
-                    kind: Some(kind.to_string()),
-                    collection_type: Some(kind.to_string()),
-                    genre: item
-                        .get("primaryGenreName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Music")
-                        .to_string(),
-                    track_count,
-                    is_official: true,
-                    explicit: item
-                        .get("collectionExplicitness")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.eq_ignore_ascii_case("explicit")),
-                    copyright: item
-                        .get("copyright")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string()),
-                    editorial_note: None,
-                    palette: derive_palette(title, "search"),
-                },
-            ));
+                let raw_date = item
+                    .get("releaseDate")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2020-01-01");
+                let year = raw_date.get(0..4).unwrap_or("2025").to_string();
+                let track_count = item.get("trackCount").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let title_l = clean_title.to_lowercase();
+                let kind = if title_l.ends_with("- single") || track_count <= 3 {
+                    "single"
+                } else if title_l.ends_with("- ep") || track_count <= 6 {
+                    "ep"
+                } else {
+                    "album"
+                };
+
+                releases.push((
+                    raw_date.to_string(),
+                    AlbumResult {
+                        id: cid
+                            .as_ref()
+                            .map(|c| format!("alb-{c}"))
+                            .unwrap_or_else(|| format!("alb-{}", slugify(clean_title))),
+                        collection_id: cid,
+                        title: clean_title.to_string(),
+                        artist: art.trim().to_string(),
+                        cover: art_url.replace("100x100bb", "600x600bb"),
+                        year,
+                        release_date: format_long_release_date(Some(raw_date))
+                            .or_else(|| Some(raw_date.get(0..10).unwrap_or(raw_date).to_string())),
+                        kind: Some(kind.to_string()),
+                        collection_type: Some(kind.to_string()),
+                        genre: item
+                            .get("primaryGenreName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&cand_genre)
+                            .to_string(),
+                        track_count,
+                        is_official: true,
+                        explicit: item
+                            .get("collectionExplicitness")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.eq_ignore_ascii_case("explicit")),
+                        copyright: item
+                            .get("copyright")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string()),
+                        editorial_note: None,
+                        palette: derive_palette(clean_title, "search"),
+                    },
+                ));
+            }
         }
 
         releases.sort_by(|a, b| b.0.cmp(&a.0));
         let sorted: Vec<AlbumResult> = releases.into_iter().map(|(_, alb)| alb).collect();
-        (artist_id, genre, sorted)
+        (Some(primary_id), Some(primary_genre), sorted)
     }
 
     async fn fetch_catalog_artists(&self, query: &str) -> Vec<(String, String, String)> {
@@ -1077,12 +1798,12 @@ impl SearchEngine {
     async fn fetch_catalog_albums(&self, query: &str) -> Vec<AlbumResult> {
         let encoded = url_encode(query);
         let url = format!(
-            "https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=12"
+            "https://itunes.apple.com/search?term={encoded}&media=music&entity=album&limit=20"
         );
         let Ok(resp) = self
             .http
             .get(&url)
-            .timeout(Duration::from_millis(1400))
+            .timeout(Duration::from_millis(1600))
             .send()
             .await
         else {
@@ -1091,6 +1812,7 @@ impl SearchEngine {
         let Ok(json) = resp.json::<Value>().await else {
             return Vec::new();
         };
+        let q_low = query.to_lowercase();
         let mut out = Vec::new();
         for item in json
             .get("results")
@@ -1107,6 +1829,10 @@ impl SearchEngine {
             let Some(art) = item.get("artworkUrl100").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let clean_title = title.trim();
+            if is_catalog_knockoff(clean_title) && !q_low.contains("cover") && !q_low.contains("karaoke") {
+                continue;
+            }
             let cid = item
                 .get("collectionId")
                 .and_then(|v| v.as_u64())
@@ -1117,7 +1843,7 @@ impl SearchEngine {
                 .unwrap_or("2025-01-01");
             let year = raw_date.get(0..4).unwrap_or("2025").to_string();
             let track_count = item.get("trackCount").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            let title_l = title.to_lowercase();
+            let title_l = clean_title.to_lowercase();
             let kind = if title_l.ends_with("- single") || track_count <= 3 {
                 "single"
             } else if title_l.ends_with("- ep") || track_count <= 6 {
@@ -1129,9 +1855,9 @@ impl SearchEngine {
                 id: cid
                     .as_ref()
                     .map(|c| format!("alb-{c}"))
-                    .unwrap_or_else(|| format!("alb-{}", slugify(title))),
+                    .unwrap_or_else(|| format!("alb-{}", slugify(clean_title))),
                 collection_id: cid,
-                title: title.trim().to_string(),
+                title: clean_title.to_string(),
                 artist: artist.trim().to_string(),
                 cover: art.replace("100x100bb", "600x600bb"),
                 year,
@@ -1155,10 +1881,398 @@ impl SearchEngine {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_string()),
                 editorial_note: None,
-                palette: derive_palette(title, "search"),
+                palette: derive_palette(clean_title, "search"),
             });
         }
-        out
+        dedupe_artist_releases(out)
+    }
+
+    /// Official YouTube Music (`WEB_REMIX`) Album Search (`params: EgWKAQIYAWoKEAkQChADEAUQBA==`).
+    /// Unlocks complete Arabic, Raï, French, and regional albums (`MPREb_...`) alongside iTunes.
+    async fn fetch_ytmusic_albums(&self, query: &str, limit: usize) -> Vec<AlbumResult> {
+        let q = query.trim();
+        if q.len() < 2 {
+            return Vec::new();
+        }
+        let payload = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20250101.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": q,
+            "params": "EgWKAQIYAWoKEAkQChADEAUQBA=="
+        });
+        let Ok(resp) = self
+            .http
+            .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .timeout(Duration::from_millis(2400))
+            .json(&payload)
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(root) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+
+        let mut albums: Vec<AlbumResult> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut stack: Vec<&Value> = vec![&root];
+
+        while let Some(node) = stack.pop() {
+            if albums.len() >= limit {
+                break;
+            }
+            if let Some(arr) = node.as_array() {
+                for item in arr.iter().rev() {
+                    stack.push(item);
+                }
+                continue;
+            }
+            let Some(map) = node.as_object() else {
+                continue;
+            };
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                let browse_id = item
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !browse_id.starts_with("MPREb_") || !seen_ids.insert(browse_id.to_string()) {
+                    continue;
+                }
+                let title = item
+                    .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() || is_catalog_knockoff(title) {
+                    continue;
+                }
+                let sub_runs = item
+                    .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                    .and_then(|v| v.as_array());
+                let mut kind = "album";
+                let mut artist = String::new();
+                let mut year = String::new();
+                if let Some(runs) = sub_runs {
+                    for run in runs {
+                        let txt = run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if txt.is_empty() || txt == "•" || txt == "·" || txt == "," {
+                            continue;
+                        }
+                        let tl = txt.to_lowercase();
+                        if tl == "album" {
+                            kind = "album";
+                            continue;
+                        }
+                        if tl == "ep" {
+                            kind = "ep";
+                            continue;
+                        }
+                        if tl == "single" {
+                            kind = "single";
+                            continue;
+                        }
+                        if txt.len() == 4 && txt.chars().all(|c| c.is_ascii_digit()) {
+                            year = txt.to_string();
+                            continue;
+                        }
+                        if artist.is_empty() {
+                            artist = txt.to_string();
+                        }
+                    }
+                }
+                if artist.is_empty() {
+                    artist = "Unknown Artist".to_string();
+                }
+                let raw_thumb = item
+                    .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.last())
+                    .and_then(|t| t.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cover = upgrade_ytm_square_thumb(raw_thumb);
+                let explicit = item
+                    .get("badges")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|b| {
+                            b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+                                .and_then(|v| v.as_str())
+                                == Some("MUSIC_EXPLICIT_BADGE")
+                        })
+                    })
+                    .unwrap_or(false);
+
+                albums.push(AlbumResult {
+                    id: format!("ytm-{browse_id}"),
+                    collection_id: Some(browse_id.to_string()),
+                    title: title.to_string(),
+                    artist,
+                    cover,
+                    year: if year.is_empty() { "2024".to_string() } else { year },
+                    release_date: None,
+                    kind: Some(kind.to_string()),
+                    collection_type: Some(kind.to_string()),
+                    genre: "Music".to_string(),
+                    track_count: if kind == "single" { 1 } else if kind == "ep" { 5 } else { 10 },
+                    is_official: true,
+                    explicit: Some(explicit),
+                    copyright: None,
+                    editorial_note: None,
+                    palette: derive_palette(title, "search"),
+                });
+                continue;
+            }
+            for v in map.values() {
+                if v.is_object() || v.is_array() {
+                    stack.push(v);
+                }
+            }
+        }
+        albums
+    }
+
+    /// Direct YouTube Music `MPREb_` album browser returning verified ordered playable tracks.
+    async fn browse_ytmusic_album(
+        &self,
+        browse_id: &str,
+        fallback_title: &str,
+        fallback_artist: &str,
+    ) -> Option<(AlbumResult, Vec<Track>)> {
+        let payload = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20250101.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "browseId": browse_id
+        });
+        let resp = self
+            .http
+            .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .timeout(Duration::from_millis(3200))
+            .json(&payload)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let root: Value = resp.json().await.ok()?;
+
+        let mut album_title = fallback_title.trim().to_string();
+        let mut album_artist = fallback_artist.trim().to_string();
+        let mut album_cover = String::new();
+        let mut album_year = String::new();
+        let mut album_kind = "album".to_string();
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut seen_vids: HashSet<String> = HashSet::new();
+
+        // Walk header & shelf items iteratively
+        let mut stack: Vec<&Value> = vec![&root];
+        while let Some(node) = stack.pop() {
+            if let Some(arr) = node.as_array() {
+                for item in arr.iter().rev() {
+                    stack.push(item);
+                }
+                continue;
+            }
+            let Some(map) = node.as_object() else {
+                continue;
+            };
+            if let Some(hdr) = map
+                .get("musicResponsiveHeaderRenderer")
+                .or_else(|| map.get("musicDetailHeaderRenderer"))
+            {
+                if let Some(t) = hdr.pointer("/title/runs/0/text").and_then(|v| v.as_str()) {
+                    if !t.trim().is_empty() {
+                        album_title = t.trim().to_string();
+                    }
+                }
+                if let Some(a) = hdr
+                    .pointer("/straplineTextOne/runs/0/text")
+                    .and_then(|v| v.as_str())
+                {
+                    if !a.trim().is_empty() {
+                        album_artist = a.trim().to_string();
+                    }
+                }
+                if let Some(sub_runs) = hdr.pointer("/subtitle/runs").and_then(|v| v.as_array()) {
+                    for run in sub_runs {
+                        let txt = run.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let tl = txt.to_lowercase();
+                        if tl == "single" {
+                            album_kind = "single".to_string();
+                        } else if tl == "ep" {
+                            album_kind = "ep".to_string();
+                        } else if tl == "album" {
+                            album_kind = "album".to_string();
+                        } else if txt.len() == 4 && txt.chars().all(|c| c.is_ascii_digit()) {
+                            album_year = txt.to_string();
+                        } else if album_artist.is_empty()
+                            && !txt.is_empty()
+                            && txt != "•"
+                            && txt != "·"
+                        {
+                            album_artist = txt.to_string();
+                        }
+                    }
+                }
+                if let Some(thumb) = hdr
+                    .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                    .or_else(|| hdr.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.last())
+                    .and_then(|t| t.get("url"))
+                    .and_then(|v| v.as_str())
+                {
+                    album_cover = upgrade_ytm_square_thumb(thumb);
+                }
+            }
+
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                let vid = item
+                    .pointer("/playlistItemData/videoId")
+                    .or_else(|| item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId"))
+                    .or_else(|| item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId"))
+                    .and_then(|v| v.as_str());
+                if let Some(video_id) = vid {
+                    if video_id.len() == 11 && seen_vids.insert(video_id.to_string()) {
+                        let t_title = item
+                            .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !t_title.is_empty() {
+                            let t_artist = item
+                                .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty() && !s.contains("plays") && !s.contains("views"))
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    if album_artist.is_empty() {
+                                        "Unknown Artist".to_string()
+                                    } else {
+                                        album_artist.clone()
+                                    }
+                                });
+                            let dur_label = item
+                                .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("3:30")
+                                .trim()
+                                .to_string();
+                            let dur_sec = parse_mmss_seconds(&dur_label).max(30);
+                            let explicit = item
+                                .get("badges")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter().any(|b| {
+                                        b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+                                            .and_then(|v| v.as_str())
+                                            == Some("MUSIC_EXPLICIT_BADGE")
+                                    })
+                                })
+                                .unwrap_or(false);
+                            let track_num = (tracks.len() + 1) as u32;
+                            tracks.push(Track {
+                                id: video_id.to_string(),
+                                video_id: video_id.to_string(),
+                                title: t_title,
+                                artist: t_artist,
+                                channel_id: None,
+                                album: Some(album_title.clone()),
+                                album_id: Some(browse_id.to_string()),
+                                release_kind: Some(album_kind.clone()),
+                                release_year: if album_year.is_empty() { None } else { Some(album_year.clone()) },
+                                thumbnail: if album_cover.is_empty() {
+                                    format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+                                } else {
+                                    album_cover.clone()
+                                },
+                                duration_sec: dur_sec,
+                                duration_label: dur_label,
+                                category: "song".to_string(),
+                                bpm: None,
+                                is_official: true,
+                                artwork_source: Some(if album_cover.is_empty() { "fallback" } else { "studio" }.to_string()),
+                                is_square_art: Some(!album_cover.is_empty()),
+                                source_kind: Some("art_track".to_string()),
+                                track_number: Some(track_num),
+                                explicit: Some(explicit),
+                                channel_verified: Some(true),
+                                channel_kind: Some("verified_artist".to_string()),
+                                palette: derive_palette(video_id, "search"),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            for v in map.values() {
+                if v.is_object() || v.is_array() {
+                    stack.push(v);
+                }
+            }
+        }
+
+        if tracks.is_empty() {
+            return None;
+        }
+        // Backfill album cover/title/artist onto tracks if header was visited after items
+        if !album_cover.is_empty() {
+            for t in &mut tracks {
+                t.album = Some(album_title.clone());
+                t.release_kind = Some(album_kind.clone());
+                if t.thumbnail.contains("i.ytimg.com") {
+                    t.thumbnail = album_cover.clone();
+                    t.is_square_art = Some(true);
+                    t.artwork_source = Some("studio".to_string());
+                }
+            }
+        }
+
+        let album = AlbumResult {
+            id: format!("ytm-{browse_id}"),
+            collection_id: Some(browse_id.to_string()),
+            title: album_title.clone(),
+            artist: if album_artist.is_empty() { "Unknown Artist".to_string() } else { album_artist },
+            cover: album_cover,
+            year: if album_year.is_empty() { "2024".to_string() } else { album_year },
+            release_date: None,
+            kind: Some(album_kind.clone()),
+            collection_type: Some(album_kind),
+            genre: "Music".to_string(),
+            track_count: tracks.len() as u32,
+            is_official: true,
+            explicit: Some(tracks.iter().any(|t| t.explicit.unwrap_or(false))),
+            copyright: None,
+            editorial_note: None,
+            palette: derive_palette(&album_title, "search"),
+        };
+        Some((album, tracks))
     }
 
     async fn fetch_album_catalog_tracks(
@@ -1541,6 +2655,146 @@ fn score_track_relevance(track: &Track, q_norm: &str, artists: &[ArtistResult]) 
     score
 }
 
+fn merge_deezer_portraits(artists: &mut Vec<ArtistResult>, deezer: Vec<ArtistResult>) {
+    let mut existing: HashSet<String> = artists
+        .iter()
+        .map(|a| normalize_text(&a.name))
+        .collect();
+
+    for dz in deezer {
+        let key = normalize_text(&dz.name);
+        if let Some(found) = artists
+            .iter_mut()
+            .find(|a| normalize_text(&a.name) == key)
+        {
+            if found.avatar.is_empty() && !dz.avatar.is_empty() {
+                found.avatar = dz.avatar;
+            }
+            continue;
+        }
+        if !key.is_empty() && existing.insert(key) && artists.len() < 14 {
+            artists.push(dz);
+        }
+    }
+}
+
+fn build_top_results_grid(
+    query: &str,
+    artists: &[ArtistResult],
+    albums: &[AlbumResult],
+    songs: &[Track],
+) -> Vec<TopResultItem> {
+    let mut items: Vec<TopResultItem> = Vec::with_capacity(6);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(primary) = compute_top_result(query, artists, albums, songs) {
+        seen.insert(format!("{}:{}", primary.kind, primary.id));
+        items.push(primary);
+    }
+
+    // Fill with top songs (up to 3)
+    let mut added_songs = if items.first().map(|i| i.kind == "song").unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+    for song in songs {
+        if items.len() >= 6 || added_songs >= 3 {
+            break;
+        }
+        let k = format!("song:{}", song.video_id);
+        if seen.insert(k) {
+            items.push(TopResultItem {
+                kind: "song".to_string(),
+                id: song.video_id.clone(),
+                title: song.title.clone(),
+                subtitle: format!("Song · {}", song.artist),
+                image: song.thumbnail.clone(),
+                verified: song.is_official,
+                verification_tier: None,
+                channel_type_label: None,
+                is_square_art: song.is_square_art.unwrap_or(false),
+                artist: None,
+                album: None,
+                track: Some(song.clone()),
+            });
+            added_songs += 1;
+        }
+    }
+
+    // Add top album (1-2)
+    for alb in albums.iter().take(2) {
+        if items.len() >= 6 {
+            break;
+        }
+        let k = format!("album:{}", alb.id);
+        if seen.insert(k) {
+            items.push(TopResultItem {
+                kind: "album".to_string(),
+                id: alb.id.clone(),
+                title: alb.title.clone(),
+                subtitle: format!("Album · {}", alb.artist),
+                image: alb.cover.clone(),
+                verified: alb.is_official,
+                verification_tier: None,
+                channel_type_label: None,
+                is_square_art: true,
+                artist: None,
+                album: Some(alb.clone()),
+                track: None,
+            });
+        }
+    }
+
+    // Backfill remaining slots up to 6 with next songs or artists
+    for song in songs {
+        if items.len() >= 6 {
+            break;
+        }
+        let k = format!("song:{}", song.video_id);
+        if seen.insert(k) {
+            items.push(TopResultItem {
+                kind: "song".to_string(),
+                id: song.video_id.clone(),
+                title: song.title.clone(),
+                subtitle: format!("Song · {}", song.artist),
+                image: song.thumbnail.clone(),
+                verified: song.is_official,
+                verification_tier: None,
+                channel_type_label: None,
+                is_square_art: song.is_square_art.unwrap_or(false),
+                artist: None,
+                album: None,
+                track: Some(song.clone()),
+            });
+        }
+    }
+    for art in artists {
+        if items.len() >= 6 {
+            break;
+        }
+        let k = format!("artist:{}", art.id);
+        if seen.insert(k) {
+            items.push(TopResultItem {
+                kind: "artist".to_string(),
+                id: art.id.clone(),
+                title: art.name.clone(),
+                subtitle: art.subtitle.clone(),
+                image: art.avatar.clone(),
+                verified: art.verified,
+                verification_tier: art.verification_tier.clone(),
+                channel_type_label: art.channel_type_label.clone(),
+                is_square_art: true,
+                artist: Some(art.clone()),
+                album: None,
+                track: None,
+            });
+        }
+    }
+
+    items
+}
+
 fn compute_top_result(
     query: &str,
     artists: &[ArtistResult],
@@ -1570,6 +2824,31 @@ fn compute_top_result(
                 is_square_art: true,
                 artist: Some(best_artist.clone()),
                 album: None,
+                track: None,
+            });
+        }
+    }
+    // Promote exact-match official Album queries (e.g. "Sahra", "GNX", "After Hours") directly to Top Result!
+    if let Some(best_album) = albums.first() {
+        let alb_sim = name_similarity(&normalize_text(&best_album.title), &q_norm);
+        let combined_sim = name_similarity(
+            &normalize_text(&format!("{} {}", best_album.artist, best_album.title)),
+            &q_norm,
+        );
+        if (alb_sim >= 0.88 || combined_sim >= 0.85) && best_album.kind.as_deref() != Some("single") {
+            let kind_label = if best_album.kind.as_deref() == Some("ep") { "EP" } else { "Album" };
+            return Some(TopResultItem {
+                kind: "album".to_string(),
+                id: best_album.id.clone(),
+                title: best_album.title.clone(),
+                subtitle: format!("{kind_label} · {}", best_album.artist),
+                image: best_album.cover.clone(),
+                verified: best_album.is_official,
+                verification_tier: None,
+                channel_type_label: None,
+                is_square_art: true,
+                artist: None,
+                album: Some(best_album.clone()),
                 track: None,
             });
         }
@@ -1697,4 +2976,219 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+fn build_artist_catalog_aliases(primary_name: &str, requested_name: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let clean = raw.trim();
+        if clean.len() < 2 {
+            return;
+        }
+        let norm = normalize_text(clean);
+        if !norm.is_empty() && !out.iter().any(|x| normalize_text(x) == norm) {
+            out.push(clean.to_string());
+        }
+    };
+
+    push_unique(primary_name);
+
+    // Strip common YouTube channel suffixes (Officiel, Official, Music, VEVO, TV, Channel)
+    let mut stripped = primary_name.trim().to_string();
+    for suffix in [
+        " Officiel",
+        " officiel",
+        " Official",
+        " official",
+        " Music",
+        " music",
+        " VEVO",
+        " vevo",
+        " Channel",
+        " TV",
+    ] {
+        if let Some(s) = stripped.strip_suffix(suffix) {
+            stripped = s.trim().to_string();
+        }
+    }
+    push_unique(&stripped);
+
+    // Handle North African honorific prefix ("Cheb Khaled" <-> "Khaled") safely
+    let lower_stripped = stripped.to_lowercase();
+    if let Some(rest) = lower_stripped.strip_prefix("cheb ") {
+        if rest.trim().len() >= 3 {
+            let orig_rest = stripped[5..].trim();
+            push_unique(orig_rest);
+        }
+    }
+
+    if let Some(req) = requested_name {
+        let req_clean = req.trim();
+        let req_norm = normalize_text(req_clean);
+        let prim_norm = normalize_text(&stripped);
+        if !req_norm.is_empty() && req_norm != prim_norm {
+            let shares_identity = req_norm.contains(&prim_norm)
+                || prim_norm.contains(&req_norm)
+                || req_norm.strip_prefix("cheb ") == Some(prim_norm.as_str())
+                || prim_norm.strip_prefix("cheb ") == Some(req_norm.as_str());
+            // Block persona-modifier clashes like "dj khaled" vs "khaled"
+            let has_clash = ["dj ", "mc ", "lil ", "big ", "young ", "dr ", "mr "]
+                .iter()
+                .any(|p| req_norm.starts_with(p) != prim_norm.starts_with(p));
+            if shares_identity && !has_clash {
+                push_unique(req_clean);
+            }
+        }
+    }
+    out
+}
+
+fn artist_matches_aliases(candidate_artist: &str, aliases: &[String]) -> bool {
+    let cand_norm = normalize_text(candidate_artist);
+    if cand_norm.is_empty() {
+        return false;
+    }
+    // Check each alias strictly (allowing "Cheb Khaled" <-> "Khaled" while blocking "DJ Khaled")
+    let has_persona = |s: &str| {
+        ["dj ", "mc ", "lil ", "big ", "young ", "dr ", "mr "]
+            .iter()
+            .any(|p| s.starts_with(p) || s.contains(&format!(" {p}")))
+    };
+    for alias in aliases {
+        let a_norm = normalize_text(alias);
+        if a_norm.is_empty() {
+            continue;
+        }
+        if cand_norm == a_norm {
+            return true;
+        }
+        if has_persona(&cand_norm) != has_persona(&a_norm) {
+            continue;
+        }
+        if cand_norm.strip_prefix("cheb ") == Some(a_norm.as_str())
+            || a_norm.strip_prefix("cheb ") == Some(cand_norm.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_live_album_title(title: &str) -> bool {
+    let l = title.to_lowercase();
+    l.contains(" live")
+        || l.starts_with("live ")
+        || l.contains("(live")
+        || l.contains("en concert")
+        || l.contains("olympia")
+        || l.contains("bercy")
+        || l.contains("unplugged")
+        || l.contains("hafla")
+        || l.contains("mtv live")
+}
+
+fn is_catalog_knockoff(title: &str) -> bool {
+    let tl = title.to_lowercase();
+    tl.contains("(cover")
+        || tl.contains("tribute to")
+        || tl.contains("karaoke")
+        || tl.contains("made famous by")
+        || tl.contains("piano version")
+        || tl.contains("lullaby")
+        || tl.contains("8-bit")
+}
+
+fn merge_search_albums(
+    itunes_albums: Vec<AlbumResult>,
+    ytm_albums: Vec<AlbumResult>,
+) -> Vec<AlbumResult> {
+    let mut out: Vec<AlbumResult> = Vec::with_capacity(itunes_albums.len() + ytm_albums.len());
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for alb in itunes_albums.into_iter().chain(ytm_albums.into_iter()) {
+        let key = format!(
+            "{}::{}",
+            canonical_release_key(&alb.title),
+            normalize_text(&alb.artist)
+        );
+        if key.starts_with("::") || !seen.insert(key) {
+            continue;
+        }
+        out.push(alb);
+    }
+    out
+}
+
+fn score_album_relevance(
+    alb: &AlbumResult,
+    q_norm: &str,
+    artists: &[ArtistResult],
+    songs: &[Track],
+) -> f32 {
+    let title_norm = normalize_text(&alb.title);
+    let artist_norm = normalize_text(&alb.artist);
+    let combined_norm = format!("{artist_norm} {title_norm}");
+
+    let title_sim = name_similarity(&title_norm, q_norm);
+    let artist_sim = name_similarity(&artist_norm, q_norm);
+    let combined_sim = name_similarity(&combined_norm, q_norm);
+
+    let mut score = title_sim
+        .max(artist_sim * 0.90)
+        .max(combined_sim * 0.96);
+
+    if title_norm == q_norm && !q_norm.is_empty() {
+        score += 0.55;
+    }
+
+    // Authority signal: strongly boost albums whose artist matches a top artist or song returned for this query
+    // (e.g. searching "GNX" -> Kendrick Lamar's official GNX album beats obscure homonym albums!)
+    if !artist_norm.is_empty() {
+        let matches_top_song_artist = songs.iter().take(6).any(|s| {
+            let s_art = normalize_text(&s.artist);
+            !s_art.is_empty() && (s_art == artist_norm || s_art.contains(&artist_norm) || artist_norm.contains(&s_art))
+        });
+        let matches_top_artist = artists.iter().take(4).any(|a| {
+            let a_norm = normalize_text(&a.name);
+            !a_norm.is_empty() && (a_norm == artist_norm || a_norm.contains(&artist_norm) || artist_norm.contains(&a_norm))
+        });
+        if matches_top_song_artist {
+            score += 0.45;
+        }
+        if matches_top_artist {
+            score += 0.30;
+        }
+    }
+
+    // Prefer full albums & EPs over 1-track singles in the Albums rail
+    match alb.kind.as_deref() {
+        Some("album") => score += 0.22,
+        Some("ep") => score += 0.12,
+        _ => {}
+    }
+    score += (alb.track_count.min(20) as f32) * 0.012;
+    score
+}
+
+fn upgrade_ytm_square_thumb(raw_url: &str) -> String {
+    let mut url = normalize_https_url(raw_url);
+    if url.contains("lh3.googleusercontent.com") || url.contains("yt3.googleusercontent.com") {
+        if let Some(eq_idx) = url.rfind('=') {
+            url.truncate(eq_idx);
+            url.push_str("=w600-h600-l90-rj");
+        }
+    }
+    url
+}
+
+fn parse_mmss_seconds(label: &str) -> u32 {
+    let parts: Vec<u32> = label
+        .split(':')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .collect();
+    match parts.as_slice() {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => 210,
+    }
 }

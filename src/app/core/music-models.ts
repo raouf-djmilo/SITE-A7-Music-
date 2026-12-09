@@ -5,8 +5,59 @@ export interface AtmosphericPalette {
   accent: string;
 }
 
+/**
+ * Zero-cost client-side HD artwork CDN upgrader (inspired by the iOS app's artworkHelper).
+ * Upgrades Apple mzstatic, YouTube Music googleusercontent, and Deezer CDN URLs to crisp
+ * Retina 1200x1200 masters for the Full-Screen Now Playing stage without any extra API call.
+ */
+export function upgradeArtworkToHd(rawUrl?: string | null, targetSize: 600 | 1200 = 1200): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  let url = rawUrl.trim();
+  if (!url) return '';
+  if (url.startsWith('//')) url = `https:${url}`;
+
+  // Protect signed Google/YouTube URLs from breaking query signatures
+  if (url.includes('sqp=') || url.includes('Signature=') || url.includes('X-Goog-')) {
+    return url;
+  }
+
+  // 1. Apple Music / iTunes CDN -> 1200x1200bb (or 600x600bb)
+  if (url.includes('mzstatic.com')) {
+    return url.replace(/\/\d+x\d+bb\./i, `/${targetSize}x${targetSize}bb.`);
+  }
+
+  // 2. Deezer CDN -> 1000x1000 cover_xl
+  if (url.includes('dzcdn.net')) {
+    const dzSize = targetSize >= 1000 ? 1000 : 500;
+    return url.replace(/\/\d+x\d+-/i, `/${dzSize}x${dzSize}-`);
+  }
+
+  // 3. YouTube Music / Googleusercontent unsigned square art -> w1200-h1200-l95-rj
+  if (
+    url.includes('lh3.googleusercontent.com') ||
+    url.includes('yt3.googleusercontent.com') ||
+    url.includes('yt3.ggpht.com')
+  ) {
+    if (/=w\d+-h\d+[^?&]*/.test(url)) {
+      const hasPortrait = /=w\d+-h\d+[^?&]*-p\b/.test(url);
+      return url.replace(
+        /=w\d+-h\d+[^?&]*/,
+        hasPortrait
+          ? `=w${targetSize}-h${targetSize}-p-l95-rj`
+          : `=w${targetSize}-h${targetSize}-l95-rj`,
+      );
+    }
+    if (/=s\d+[^?&]*/.test(url)) {
+      return url.replace(/=s\d+[^?&]*/, `=s${targetSize}-l95-rj`);
+    }
+  }
+
+  return url;
+}
+
 export type VideoSourceKind = 'art_track' | 'official_video' | 'unofficial_upload';
 export type ArtworkSource = 'studio' | 'art_track' | 'hd_video' | 'fallback';
+export type ReleaseKind = 'album' | 'ep' | 'single' | 'playlist' | 'standalone';
 
 export interface Track {
   id: string;
@@ -15,6 +66,8 @@ export interface Track {
   artist: string;
   channelId?: string;
   album?: string;
+  albumId?: string;
+  releaseKind?: ReleaseKind;
   releaseYear?: string;
   thumbnail: string;
   durationSec: number;
@@ -39,7 +92,45 @@ export interface CoverResolution {
   sourceKind: VideoSourceKind;
   isSquareArt: boolean;
   album?: string;
+  albumId?: string;
+  releaseKind?: ReleaseKind;
   cached: boolean;
+}
+
+export interface StreamResolution {
+  schemaVersion: string;
+  videoId: string;
+  engine: string;
+  mode: 'direct_audio' | 'hls_audio' | 'youtube_fallback';
+  source: string;
+  streamUrl: string | null;
+  mimeType: string | null;
+  qualityLabel: string | null;
+  durationSec: number | null;
+  backgroundCapable: boolean;
+  expiresAtMs: number;
+  cached: boolean;
+  latencyMs: number;
+}
+
+export interface PlayableMirrorsResponse {
+  videoId: string;
+  query: string;
+  candidates: Track[];
+  embeddableCount: number;
+  latencyMs: number;
+  cached: boolean;
+}
+
+export interface MoodMixCard {
+  id: string;
+  kicker: string;
+  title: string;
+  subtitle: string;
+  query: string;
+  colors: [string, string, string];
+  seed: string;
+  motif: 'waves' | 'orbs' | 'rings' | 'prism';
 }
 
 export type VerificationTier = 'official_artist' | 'topic_artist' | 'verified_channel' | 'unofficial';
@@ -109,17 +200,41 @@ export interface TopResultItem {
   album?: AlbumResult;
 }
 
+export interface SearchSuggestEntity {
+  kind: 'artist' | 'song' | 'album';
+  id: string;
+  title: string;
+  subtitle: string;
+  image: string;
+  artist: string;
+  album?: string;
+  explicit?: boolean;
+  collectionId?: string;
+  track?: Track;
+}
+
+export interface SearchSuggestResponse {
+  engine: string;
+  query: string;
+  cached: boolean;
+  latencyMs: number;
+  queries: string[];
+  items: SearchSuggestEntity[];
+}
+
 export interface StructuredSearchResponse {
   engine: string;
   query: string;
   cached: boolean;
   latencyMs: number;
   topResult: TopResultItem | null;
+  topResults?: TopResultItem[];
   artists: ArtistResult[];
   albums: AlbumResult[];
   playlists: PlaylistResult[];
   songs: Track[];
   videos: Track[];
+  shorts?: Track[];
 }
 
 export interface ArtistProfileResponse {
@@ -131,6 +246,7 @@ export interface ArtistProfileResponse {
   essentialAlbums: AlbumResult[];
   albums: AlbumResult[];
   singles: AlbumResult[];
+  liveAlbums?: AlbumResult[];
   appearsOn: AlbumResult[];
   musicVideos: Track[];
   playlists: PlaylistResult[];
@@ -189,8 +305,13 @@ export interface HomeFeedResponse {
   engine: string;
   spotlights: EditorialSpotlight[];
   quickPicks: Track[];
+  newReleases?: AlbumResult[];
+  recentReleases?: AlbumResult[];
+  trendingTracks?: Track[];
+  moodMixes?: MoodMixCard[];
   shelves: Shelf[];
   stations: RadioStation[];
+  updatedAt?: string;
 }
 
 export interface SearchResponse {
@@ -210,8 +331,19 @@ export interface RadioResponse {
 export interface UserPlaylist {
   id: string;
   name: string;
+  description?: string;
+  cover?: string;
   createdAt: number;
+  updatedAt?: number;
   tracks: Track[];
+}
+
+export interface FavoriteArtistItem {
+  id: string;
+  name: string;
+  avatar: string;
+  channelId?: string;
+  addedAt: string;
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -430,6 +562,70 @@ export const STATIC_FALLBACK_HOME: HomeFeedResponse = {
     },
   ],
   quickPicks: STATIC_FALLBACK_TRACKS,
+  newReleases: [],
+  trendingTracks: [],
+  moodMixes: [
+    {
+      id: 'mix-maghreb-pulse',
+      kicker: 'A7 Essentials',
+      title: 'Maghreb Pulse',
+      subtitle: 'Raï, North African pop & modern club anthems',
+      query: 'Soolking Khaled Algerian Rai Maghreb hits official audio',
+      colors: ['#FA243C', '#E11D48', '#7C2D12'],
+      seed: 'maghreb-pulse',
+      motif: 'waves',
+    },
+    {
+      id: 'mix-late-night',
+      kicker: 'After Hours',
+      title: 'Late Night Drive',
+      subtitle: 'Atmospheric R&B, synthwave & dark pop grooves',
+      query: 'The Weeknd Don Toliver late night chill drive official audio',
+      colors: ['#1E1B4B', '#4338CA', '#0EA5E9'],
+      seed: 'late-night-drive',
+      motif: 'orbs',
+    },
+    {
+      id: 'mix-cadence-run',
+      kicker: 'Energy Mix',
+      title: 'High-Cadence Run',
+      subtitle: 'Fast electronic & workout anthems',
+      query: 'high energy electronic workout running hits official audio',
+      colors: ['#F97316', '#EF4444', '#DB2777'],
+      seed: 'cadence-run',
+      motif: 'rings',
+    },
+    {
+      id: 'mix-pure-focus',
+      kicker: 'Deep Flow',
+      title: 'Pure Focus',
+      subtitle: 'Minimal ambient & crisp instrumental clarity',
+      query: 'ambient chill electronic focus instrumental music',
+      colors: ['#0F766E', '#0284C7', '#1D4ED8'],
+      seed: 'pure-focus',
+      motif: 'prism',
+    },
+    {
+      id: 'mix-global-heat',
+      kicker: 'Chart Radar',
+      title: 'Global Heat',
+      subtitle: 'Top charting global pop & hip-hop releases',
+      query: 'global top hits pop hip hop official audio',
+      colors: ['#7C3AED', '#EC4899', '#F43F5E'],
+      seed: 'global-heat',
+      motif: 'waves',
+    },
+    {
+      id: 'mix-golden-hour',
+      kicker: 'Sunset Mood',
+      title: 'Golden Hour',
+      subtitle: 'Warm afrobeats, indie & acoustic vibes',
+      query: 'chill afrobeats acoustic sunset vibes official audio',
+      colors: ['#D97706', '#EA580C', '#BE185D'],
+      seed: 'golden-hour',
+      motif: 'orbs',
+    },
+  ],
   shelves: [
     {
       id: 'shelf-rai',

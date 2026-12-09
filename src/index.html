@@ -1,18 +1,18 @@
 <!doctype html>
-<html lang="en" class="scroll-smooth">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>A7 Music — Your music. Pure liquid glass.</title>
+    <title>A7 Music — Web Player</title>
     <base href="/" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Official website and legal portal for A7 Music — the iPhone music player crafted with iOS Liquid Glass, personal library tools, offline playback, and optional read-only YouTube sync."
+      content="A7 Music Web Player — Pure Liquid Glass music & video listening, local offline downloads, and optional cloud sync across iPhone, Android, and Web."
     />
-    <meta property="og:title" content="A7 Music — Your music. Pure liquid glass." />
+    <meta property="og:title" content="A7 Music — Web Player" />
     <meta
       property="og:description"
-      content="Official website and legal portal for A7 Music — personal library organization, offline listening, cover-reactive glossy interface, and optional read-only Google & YouTube sync."
+      content="Listen in your browser with A7 Music Web Player — cover-reactive Liquid Glass visuals, local offline downloads, and optional read-only Google & YouTube sync."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://music.a7guide.click/" />
@@ -20,13 +20,23 @@
     <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#050507" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://music.a7guide.click/" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="A7 Music" />
     <link rel="icon" type="image/png" href="/app-icon.png" />
     <link rel="apple-touch-icon" href="/app-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
+    />
+    <link
+      href="https://fonts.googleapis.com/icon?family=Material+Icons"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
     <script>
       (function () {
@@ -41,8 +51,106 @@
         } catch (e) {}
       })();
     </script>
+    <!-- Zero-JS Instant Boot Shell Styles (auto-removed the exact millisecond Angular mounts — zero fake timer) -->
+    <style>
+      #a7-boot-screen {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: #f5f5f7;
+        color: #1d1d1f;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif;
+        z-index: 9999;
+      }
+      html.dark #a7-boot-screen {
+        background: #050507;
+        color: #f5f5f7;
+      }
+      .a7-boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        padding: 28px 34px;
+        border-radius: 28px;
+        background: rgba(255, 255, 255, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        box-shadow: 0 22px 60px -18px rgba(15, 23, 42, 0.16);
+      }
+      html.dark .a7-boot-card {
+        background: rgba(28, 30, 38, 0.72);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 28px 70px -18px rgba(0, 0, 0, 0.65);
+      }
+      .a7-boot-badge {
+        width: 56px;
+        height: 56px;
+        border-radius: 16px;
+        background: linear-gradient(145deg, #ff375f 0%, #fa243c 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #ffffff;
+        font-weight: 800;
+        font-size: 21px;
+        letter-spacing: -0.04em;
+        box-shadow: 0 12px 28px -8px rgba(250, 36, 60, 0.55);
+      }
+      .a7-boot-title {
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin: 0;
+      }
+      .a7-boot-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 12.5px;
+        font-weight: 500;
+        opacity: 0.65;
+      }
+      .a7-boot-spinner {
+        width: 15px;
+        height: 15px;
+        border-radius: 9999px;
+        border: 2px solid currentColor;
+        border-right-color: transparent;
+        animation: a7BootSpin 0.75s linear infinite;
+      }
+      @keyframes a7BootSpin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      /* Zero-FOUC Guards: hidden stage & popups NEVER flash before external styles settle */
+      .a7-stage-shell:not(.a7-stage-open) {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+      }
+      .apple-volume-capsule:not(.a7-vol-open) {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+    </style>
   </head>
-  <body class="antialiased selection:bg-[#FA243C]/20 selection:text-[#FA243C] dark:selection:bg-[#FF375F]/30 dark:selection:text-[#FF6482]">
-    <app-root></app-root>
+  <body class="selection:bg-[#FA243C]/20 selection:text-[#FA243C] dark:selection:bg-[#FF375F]/30 dark:selection:text-[#FF6482]">
+    <app-root>
+      <div id="a7-boot-screen" role="status" aria-live="polite" aria-label="Loading A7 Music">
+        <div class="a7-boot-card">
+          <div class="a7-boot-badge" aria-hidden="true">A7</div>
+          <p class="a7-boot-title">A7 Music</p>
+          <div class="a7-boot-row">
+            <span class="a7-boot-spinner" aria-hidden="true"></span>
+            <span>Loading Web Player...</span>
+          </div>
+        </div>
+      </div>
+    </app-root>
   </body>
 </html>

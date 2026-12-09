@@ -3,12 +3,8 @@ import {Routes} from '@angular/router';
 export const routes: Routes = [
   {
     path: '',
-    title: 'A7 Music — Your music. Pure liquid glass.',
-    loadComponent: () => import('./pages/overview').then((m) => m.OverviewPage),
-  },
-  {
-    path: 'listen',
-    title: 'Web Player — A7 Music',
+    pathMatch: 'full',
+    title: 'A7 Music — Web Player',
     loadComponent: () => import('./pages/listen').then((m) => m.ListenPage),
   },
   {
@@ -20,6 +16,17 @@ export const routes: Routes = [
     path: 'terms',
     title: 'Terms of Service — A7 Music',
     loadComponent: () => import('./pages/terms').then((m) => m.TermsPage),
+  },
+  // Clean backwards-compatible redirects for any legacy bookmarks or old shared links
+  {
+    path: 'listen',
+    redirectTo: '',
+    pathMatch: 'full',
+  },
+  {
+    path: 'overview',
+    redirectTo: '',
+    pathMatch: 'full',
   },
   {
     path: '**',

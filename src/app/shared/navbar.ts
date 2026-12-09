@@ -30,19 +30,12 @@ import {AppIcon} from './app-icon';
             </span>
           </a>
 
-          <!-- Zone 2: Desktop single-line nav links -->
+          <!-- Zone 2: Desktop single-line nav links (Legal Portal -> direct return to Web Player root) -->
           <div class="hidden md:flex items-center gap-1 text-[14px] font-medium">
             <a
               routerLink="/"
-              routerLinkActive="bg-black/[0.06] dark:bg-white/[0.12] text-[#1d1d1f] dark:text-white"
-              [routerLinkActiveOptions]="{exact: true}"
-              class="px-3.5 py-1.5 rounded-full text-[#515154] dark:text-[#b4b4bd] hover:text-[#1d1d1f] dark:hover:text-white transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071E3]"
-            >
-              Overview
-            </a>
-            <a
-              routerLink="/listen"
               routerLinkActive="bg-black/[0.06] dark:bg-white/[0.12] text-[#FA243C] dark:text-[#FF375F]"
+              [routerLinkActiveOptions]="{exact: true}"
               class="px-3.5 py-1.5 rounded-full font-semibold text-[#FA243C] dark:text-[#FF375F] hover:bg-[#FA243C]/10 dark:hover:bg-[#FF375F]/15 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FA243C]"
             >
               Web Player
@@ -166,16 +159,8 @@ import {AppIcon} from './app-icon';
           >
             <a
               routerLink="/"
-              routerLinkActive="bg-black/[0.06] dark:bg-white/[0.12] text-[#1d1d1f] dark:text-white"
-              [routerLinkActiveOptions]="{exact: true}"
-              (click)="closeMobileMenu()"
-              class="px-4 py-3 rounded-2xl text-[15px] font-medium text-[#515154] dark:text-[#b4b4bd] hover:text-[#1d1d1f] dark:hover:text-white transition-colors"
-            >
-              Overview
-            </a>
-            <a
-              routerLink="/listen"
               routerLinkActive="bg-[#FA243C]/12 dark:bg-[#FF375F]/20 text-[#FA243C] dark:text-[#FF375F]"
+              [routerLinkActiveOptions]="{exact: true}"
               (click)="closeMobileMenu()"
               class="px-4 py-3 rounded-2xl text-[15px] font-semibold text-[#FA243C] dark:text-[#FF375F] hover:bg-[#FA243C]/10 transition-colors"
             >

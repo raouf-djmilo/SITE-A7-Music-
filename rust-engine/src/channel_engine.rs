@@ -29,6 +29,7 @@ pub struct ChannelBrowseBundle {
     pub bio: Option<String>,
     pub verified: bool,
     pub is_official_artist: bool,
+    #[allow(dead_code)]
     pub classification: ChannelClassification,
     pub tracks: Vec<Track>,
     pub videos: Vec<Track>,
@@ -215,6 +216,26 @@ pub fn name_similarity(a: &str, b: &str) -> f32 {
     inter / union
 }
 
+fn strip_channel_name_suffixes(norm_name: &str) -> String {
+    let mut s = norm_name.trim().to_string();
+    loop {
+        let mut changed = false;
+        for suffix in [" officiel", " official", " music", " vevo"] {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                let r = rest.trim();
+                if r.len() >= 2 {
+                    s = r.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
 /// Computes smart channel ranking score with strict persona disambiguation (`Khaled` vs `DJ Khaled`),
 /// handle matching (`@ChebKhaledOfficielMusic`), verification tier weight, and subscriber authority.
 pub fn score_channel_for_query(query: &str, ch: &ArtistResult) -> f32 {
@@ -223,20 +244,38 @@ pub fn score_channel_for_query(query: &str, ch: &ArtistResult) -> f32 {
     let q_clean_raw = q_trimmed.trim_start_matches('@');
     let q_norm = normalize_channel_text(q_clean_raw);
     let name_norm = normalize_channel_text(&ch.name);
+    let base_name_norm = strip_channel_name_suffixes(&name_norm);
 
-    let mut score = name_similarity(&name_norm, &q_norm);
+    let mut score = name_similarity(&name_norm, &q_norm).max(name_similarity(&base_name_norm, &q_norm));
 
-    if name_norm == q_norm && !q_norm.is_empty() {
+    if !q_norm.is_empty() && (name_norm == q_norm || base_name_norm == q_norm) {
         score += 0.65;
     }
+
+    let subs = parse_subscriber_count(ch.subscriber_label.as_deref());
+    let tier = ch
+        .verification_tier
+        .as_deref()
+        .unwrap_or_else(|| match ch.channel_kind.as_str() {
+            "verified_artist" => "official_artist",
+            "topic_artist" => "topic_artist",
+            "verified_channel" => "verified_channel",
+            _ => "unofficial",
+        });
 
     if let Some(handle) = ch.channel_handle.as_deref() {
         let h_norm = normalize_channel_text(handle.trim_start_matches('@'));
         let q_compact = q_norm.replace(' ', "");
         if !h_norm.is_empty() && (h_norm == q_compact || h_norm == q_norm) {
-            score += if is_handle_query { 2.2 } else { 1.4 };
+            if is_handle_query {
+                score += 2.2;
+            } else if tier != "unofficial" || subs >= 10_000 {
+                score += 1.25;
+            } else {
+                score += 0.25;
+            }
         } else if !q_compact.is_empty() && h_norm.contains(&q_compact) {
-            score += 0.45;
+            score += if tier != "unofficial" || subs >= 10_000 { 0.45 } else { 0.10 };
         }
     }
 
@@ -250,33 +289,28 @@ pub fn score_channel_for_query(query: &str, ch: &ArtistResult) -> f32 {
         score -= 0.52;
     }
 
-    let tier = ch
-        .verification_tier
-        .as_deref()
-        .unwrap_or_else(|| match ch.channel_kind.as_str() {
-            "verified_artist" => "official_artist",
-            "topic_artist" => "topic_artist",
-            "verified_channel" => "verified_channel",
-            _ => "unofficial",
-        });
-
     let tier_boost = match tier {
-        "official_artist" => 0.90,
+        "official_artist" => 1.15,
         "verified_channel" => {
             if ch.is_studio_or_label.unwrap_or(false) {
                 0.46
             } else {
-                0.24
+                0.35
             }
         }
-        "topic_artist" => 0.34,
-        _ => 0.0,
+        "topic_artist" => 0.42,
+        _ => {
+            if !is_handle_query && subs < 1_000 {
+                -0.35
+            } else {
+                0.0
+            }
+        }
     };
     score += tier_boost;
 
-    let subs = parse_subscriber_count(ch.subscriber_label.as_deref());
     if subs > 0 {
-        score += ((subs as f32 + 10.0).log10() * 0.085).min(0.68);
+        score += ((subs as f32 + 10.0).log10() * 0.095).min(0.76);
     }
 
     score
@@ -955,7 +989,9 @@ fn parse_lockup_node(
                         clean_artist
                     },
                     channel_id: Some(channel_id.to_string()),
-                    album: Some("YouTube Music".to_string()),
+                    album: None,
+                    album_id: None,
+                    release_kind: None,
                     release_year: None,
                     thumbnail: raw_thumb,
                     duration_sec,
@@ -1027,7 +1063,9 @@ pub fn parse_video_node(v: &Value) -> Option<(Track, bool)> {
         title: title.to_string(),
         artist: clean_artist,
         channel_id,
-        album: Some("YouTube Music".to_string()),
+        album: None,
+        album_id: None,
+        release_kind: None,
         release_year: None,
         thumbnail: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
         duration_sec,
@@ -1134,6 +1172,8 @@ mod tests {
             artist: artist.into(),
             channel_id: Some(cid.into()),
             album: None,
+            album_id: None,
+            release_kind: None,
             release_year: None,
             thumbnail: String::new(),
             duration_sec: 180,

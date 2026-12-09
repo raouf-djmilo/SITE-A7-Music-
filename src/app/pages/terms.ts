@@ -35,9 +35,9 @@ interface TocItem {
               Terms of Service
             </h1>
             <p class="text-[16px] leading-[1.6] text-[#515154] dark:text-[#b4b4bd]">
-              The terms governing your personal use of the A7 Music iPhone application, our official
-              web portal at music.a7guide.click, optional YouTube API integration, and intellectual
-              property protections.
+              The terms governing your personal use of the A7 Music mobile applications (iPhone
+              &amp; Android), our official Web Player and portal at music.a7guide.click, optional
+              YouTube API integration, and intellectual property protections.
             </p>
           </div>
 
@@ -51,7 +51,7 @@ interface TocItem {
             <span aria-hidden="true" class="hidden sm:inline text-black/20 dark:text-white/20">&middot;</span>
             <div>
               <span class="text-[#6e6e73] dark:text-[#86868b]">Last Updated:</span>
-              <span class="ml-1.5 font-medium text-[#1d1d1f] dark:text-[#f5f5f7]">December 3, 2026</span>
+              <span class="ml-1.5 font-medium text-[#1d1d1f] dark:text-[#f5f5f7]">December 4, 2026</span>
             </div>
             <span aria-hidden="true" class="hidden sm:inline text-black/20 dark:text-white/20">&middot;</span>
             <div>
@@ -83,7 +83,7 @@ interface TocItem {
             </h2>
             <p class="text-[13px] leading-relaxed text-[#515154] dark:text-[#a1a1aa]">
               Limited, revocable license strictly for private, non-commercial listening on your
-              personal Apple devices.
+              personal iOS, Android, and web-enabled devices.
             </p>
           </div>
 
@@ -103,7 +103,7 @@ interface TocItem {
             </h2>
             <p class="text-[13px] leading-relaxed text-[#515154] dark:text-[#a1a1aa]">
               A7 Music is independent and not affiliated with Apple Inc., Apple Music, Google LLC,
-              or YouTube.
+              Android, or YouTube.
             </p>
           </div>
 
@@ -182,7 +182,7 @@ interface TocItem {
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
               By downloading, installing, accessing, or using the <strong class="font-semibold text-[#1d1d1f] dark:text-white">A7 Music</strong>
-              iOS application or our official website at
+              mobile applications (iOS/iPhone and Android) or our official website and Web Player at
               <a
                 href="https://music.a7guide.click/"
                 class="text-[#0071E3] dark:text-[#2997FF] hover:underline"
@@ -213,20 +213,21 @@ interface TocItem {
               2. Service Description &amp; Explicit Non-Affiliation Disclaimer
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
-              A7 Music is a personal iPhone music player and library management interface offering
-              cover-reactive Liquid Glass visuals, playlist and artist organization, adaptive radio
-              recommendations, local offline playback management, and optional read-only Google
-              &amp; YouTube library synchronization.
+              A7 Music is a personal cross-platform music player and library management interface
+              for iPhone (iOS), Android, and the Web (<code class="text-[13px]">music.a7guide.click</code>)
+              offering cover-reactive Liquid Glass visuals, playlist and artist organization,
+              adaptive radio recommendations, local offline playback management on mobile devices,
+              and optional read-only Google &amp; YouTube library synchronization.
             </p>
             <div class="liquid-glass-subtle rounded-2xl p-5 text-[14.5px] leading-relaxed text-[#515154] dark:text-[#c7c7cf]">
               <strong class="font-semibold text-[#1d1d1f] dark:text-white">Explicit Non-Affiliation Notice:</strong>
               A7 Music is an independent software project. It is
               <strong class="font-semibold text-[#1d1d1f] dark:text-white">not affiliated with, endorsed by, sponsored by, or officially connected with</strong>
-              Apple Inc., Apple Music, Google LLC, Alphabet Inc., or YouTube. &ldquo;Apple,&rdquo;
+              Apple Inc., Apple Music, Google LLC, Alphabet Inc., Android, or YouTube. &ldquo;Apple,&rdquo;
               &ldquo;iPhone,&rdquo; &ldquo;iOS,&rdquo; and &ldquo;Apple Music&rdquo; are trademarks
-              of Apple Inc. &ldquo;Google,&rdquo; &ldquo;YouTube,&rdquo; and &ldquo;Firebase&rdquo;
-              are trademarks of Google LLC. All trademarks remain the exclusive property of their
-              respective owners.
+              of Apple Inc. &ldquo;Google,&rdquo; &ldquo;Android,&rdquo; &ldquo;Google Play,&rdquo;
+              &ldquo;YouTube,&rdquo; and &ldquo;Firebase&rdquo; are trademarks of Google LLC. All
+              trademarks remain the exclusive property of their respective owners.
             </div>
           </section>
 
@@ -238,8 +239,8 @@ interface TocItem {
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
               Subject to your full compliance with these Terms, we grant you a limited,
               non-exclusive, non-transferable, non-sublicensable, revocable license to install and
-              use A7 Music on Apple devices you own or control solely for your personal,
-              non-commercial entertainment.
+              use A7 Music on personal iOS, Android, or web-browser devices you own or control
+              solely for your personal, non-commercial entertainment.
             </p>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
               You agree that you will <strong class="font-semibold text-[#1d1d1f] dark:text-white">not</strong>:
@@ -271,11 +272,14 @@ interface TocItem {
               4. Accounts, Google Sign-In &amp; Mandatory YouTube API Services Notice
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
-              You may use A7 Music in Guest Mode without creating an account. If you optionally
-              choose &ldquo;Continue with Google&rdquo; to sync your playlists, liked music, and
-              subscribed artists, you authorize A7 Music to access your basic Google profile and
-              read-only YouTube library data via official Google OAuth 2.0 flows. You remain
-              responsible for maintaining the security of your Google account and device.
+              You may use A7 Music in Guest Mode on iPhone, Android, or the Web Player without
+              creating an account. If you optionally choose &ldquo;Sign In with Google,&rdquo; A7
+              Music authenticates your unified account across all three platforms via official
+              Google OAuth 2.0 flows to synchronize your Liked Songs, Playlists, and Favorite
+              Artists in Cloud Firestore. On mobile apps, you may additionally authorize optional
+              read-only YouTube access (<code class="text-[13px]">youtube.readonly</code>) to import
+              your YouTube library. You remain responsible for maintaining the security of your
+              Google account and device.
             </p>
 
             <div
@@ -358,11 +362,12 @@ interface TocItem {
               6. Offline Playback &amp; User Responsibility
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
-              A7 Music provides local library management and offline playback features designed for
-              convenient personal listening on your iPhone. You are solely responsible for ensuring
-              that any audio files, playlists, or cached media you store or play locally on your
-              device comply with applicable copyright laws, platform terms, and personal use rights
-              in your jurisdiction, and for managing available storage space on your device.
+              A7 Music provides local library management and offline playback features on mobile
+              devices (iPhone &amp; Android), alongside browser-based streaming in our official Web
+              Player. You are solely responsible for ensuring that any audio files, playlists, or
+              cached media you store or play locally on your device comply with applicable copyright
+              laws, platform terms, and personal use rights in your jurisdiction, and for managing
+              available storage space on your device.
             </p>
           </section>
 
@@ -372,10 +377,11 @@ interface TocItem {
               7. Software / OTA Updates, Third-Party APIs &amp; Service Availability
             </h2>
             <p class="text-[15px] leading-[1.7] text-[#515154] dark:text-[#c7c7cf]">
-              We may release software patches, iOS compatibility updates, or over-the-air (OTA)
-              configuration improvements to enhance security, reliability, or Liquid Glass
-              performance. Certain features depend on third-party infrastructure and APIs —
-              including Apple iOS frameworks, Firebase/Google Cloud, Google Sign-In, and YouTube
+              We may release software patches, iOS and Android compatibility updates, Web Player
+              improvements, or over-the-air (OTA) configuration enhancements to improve security,
+              reliability, or Liquid Glass performance. Certain features depend on third-party
+              infrastructure and APIs — including Apple iOS and Google Android frameworks,
+              Cloudflare Edge infrastructure, Firebase/Google Cloud, Google Sign-In, and YouTube
               Data APIs. We cannot guarantee uninterrupted availability, and features may be
               modified, rate-limited, or discontinued if third-party APIs change, impose quotas, or
               cease operation.

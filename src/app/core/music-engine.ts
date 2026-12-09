@@ -7,12 +7,15 @@ import {
   ArtistProfileResponse,
   CoverResolution,
   HomeFeedResponse,
+  PlayableMirrorsResponse,
   PlaylistDetailResponse,
   PlaylistResult,
   RadioResponse,
   SearchResponse,
+  SearchSuggestResponse,
   STATIC_FALLBACK_HOME,
   STATIC_FALLBACK_TRACKS,
+  StreamResolution,
   StructuredSearchResponse,
   Track,
 } from './music-models';
@@ -22,22 +25,37 @@ export class MusicEngine {
   private readonly platformId = inject(PLATFORM_ID);
   private readonly clientSearchCache = new Map<string, Track[]>();
   private readonly clientStructuredCache = new Map<string, StructuredSearchResponse>();
+  private readonly clientSuggestCache = new Map<string, SearchSuggestResponse>();
   private readonly clientArtistCache = new Map<string, ArtistProfileResponse>();
   private readonly clientAlbumCache = new Map<string, AlbumDetailResponse>();
   private readonly clientPlaylistCache = new Map<string, PlaylistDetailResponse>();
   private readonly clientCoverCache = new Map<string, CoverResolution>();
+  private readonly inFlightCovers = new Map<string, Promise<CoverResolution | null>>();
+  private readonly clientStreamCache = new Map<string, StreamResolution>();
+  private readonly inFlightStreams = new Map<string, Promise<StreamResolution | null>>();
+  private readonly clientPlayableCache = new Map<string, Track[]>();
+  private readonly inFlightPlayable = new Map<string, Promise<Track[]>>();
 
   private homeLoaded = false;
+  private homeInFlight: Promise<HomeFeedResponse | null> | null = null;
   private searchAbort: AbortController | null = null;
+  private suggestAbort: AbortController | null = null;
   private artistAbort: AbortController | null = null;
   private albumAbort: AbortController | null = null;
   private playlistAbort: AbortController | null = null;
 
   readonly homeFeed = signal<HomeFeedResponse>(STATIC_FALLBACK_HOME);
   readonly loadingHome = signal(false);
+  /** Real network readiness for the initial live catalog — strictly driven by actual fetch state (zero fake timers). */
+  readonly homeStatus = signal<'loading' | 'ready' | 'offline'>(
+    isPlatformBrowser(this.platformId) ? 'loading' : 'ready',
+  );
+  readonly homeSlow = signal(false);
   readonly searching = signal(false);
   readonly searchResults = signal<Track[]>([]);
   readonly structuredSearch = signal<StructuredSearchResponse | null>(null);
+  readonly searchSuggest = signal<SearchSuggestResponse | null>(null);
+  readonly suggesting = signal(false);
   readonly lastQuery = signal('');
   readonly radioLoading = signal(false);
 
@@ -48,54 +66,266 @@ export class MusicEngine {
   readonly loadingPlaylist = signal(false);
   readonly playlistDetail = signal<PlaylistDetailResponse | null>(null);
 
-  async loadHome(): Promise<HomeFeedResponse | null> {
-    if (!isPlatformBrowser(this.platformId) || this.homeLoaded) {
+  async loadHome(forceRetry = false): Promise<HomeFeedResponse | null> {
+    if (!isPlatformBrowser(this.platformId)) {
+      this.homeStatus.set('ready');
       return this.homeFeed();
     }
-    this.loadingHome.set(true);
-    try {
-      const resp = await fetch('/api/music/home');
-      if (resp.ok) {
-        const data = (await resp.json()) as HomeFeedResponse;
-        if (data?.quickPicks?.length) {
-          this.homeFeed.set(data);
-          this.homeLoaded = true;
-          return data;
-        }
-      }
-    } catch {
-      // Curated fallback is already loaded synchronously at 0ms
-    } finally {
-      this.loadingHome.set(false);
+    if (this.homeLoaded && !forceRetry) {
+      this.homeStatus.set('ready');
+      return this.homeFeed();
     }
-    return null;
+    if (this.homeInFlight && !forceRetry) {
+      return this.homeInFlight;
+    }
+
+    const work = (async (): Promise<HomeFeedResponse | null> => {
+      this.loadingHome.set(true);
+      this.homeStatus.set('loading');
+      this.homeSlow.set(false);
+
+      const slowTimer = window.setTimeout(() => {
+        if (this.loadingHome()) {
+          this.homeSlow.set(true);
+        }
+      }, 3500);
+
+      const ac = new AbortController();
+      const abortTimer = window.setTimeout(() => ac.abort(), 14000);
+
+      try {
+        const resp = await fetch('/api/music/home?v=5', {signal: ac.signal});
+        if (resp.ok) {
+          const data = (await resp.json()) as HomeFeedResponse;
+          if (data?.quickPicks?.length) {
+            this.homeFeed.set(data);
+            this.homeLoaded = true;
+            this.homeStatus.set('ready');
+            return data;
+          }
+        }
+        this.homeStatus.set(navigator.onLine === false ? 'offline' : 'ready');
+      } catch {
+        this.homeStatus.set('offline');
+      } finally {
+        window.clearTimeout(slowTimer);
+        window.clearTimeout(abortTimer);
+        this.loadingHome.set(false);
+        this.homeSlow.set(false);
+        this.homeInFlight = null;
+      }
+      return null;
+    })();
+
+    this.homeInFlight = work;
+    return work;
   }
 
   async resolveCover(track: Track): Promise<CoverResolution | null> {
-    if (!isPlatformBrowser(this.platformId)) return null;
+    if (
+      !isPlatformBrowser(this.platformId) ||
+      !track?.videoId ||
+      track.videoId.startsWith('resolve:')
+    ) {
+      return null;
+    }
     const hit = this.clientCoverCache.get(track.videoId);
     if (hit) return hit;
 
-    try {
-      const url = `/api/music/cover?videoId=${encodeURIComponent(track.videoId)}&title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist)}`;
-      const resp = await fetch(url);
-      if (resp.ok) {
-        const data = (await resp.json()) as CoverResolution;
-        if (data?.artworkUrl) {
-          this.clientCoverCache.set(track.videoId, data);
-          return data;
+    const pending = this.inFlightCovers.get(track.videoId);
+    if (pending) return pending;
+
+    const work = (async (): Promise<CoverResolution | null> => {
+      try {
+        const url =
+          `/api/music/cover?videoId=${encodeURIComponent(track.videoId)}` +
+          `&title=${encodeURIComponent(track.title)}` +
+          `&artist=${encodeURIComponent(track.artist)}&v=2`;
+        const resp = await fetch(url);
+        if (resp.ok) {
+          const data = (await resp.json()) as CoverResolution;
+          if (data?.artworkUrl) {
+            this.setBoundedCache(this.clientCoverCache, track.videoId, data, 160);
+            return data;
+          }
         }
+      } catch {
+        // Ignore network hiccups
+      } finally {
+        this.inFlightCovers.delete(track.videoId);
       }
-    } catch {
-      // Ignore network hiccups
+      return null;
+    })();
+
+    this.inFlightCovers.set(track.videoId, work);
+    return work;
+  }
+
+  /**
+   * Resolves a strict-verified direct/HLS background-playable audio stream via `/api/music/stream`
+   * (served by Rust Engine v2 or Cloudflare Edge v2) with client-side TTL cache
+   * and in-flight request deduplication.
+   */
+  async resolveStream(track: Track): Promise<StreamResolution | null> {
+    if (!isPlatformBrowser(this.platformId) || !track?.videoId) return null;
+
+    const hit = this.clientStreamCache.get(track.videoId);
+    if (hit && (hit.expiresAtMs === 0 || Date.now() < hit.expiresAtMs - 60_000)) {
+      return hit;
+    }
+
+    const pending = this.inFlightStreams.get(track.videoId);
+    if (pending) return pending;
+
+    const work = (async (): Promise<StreamResolution | null> => {
+      try {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 5500);
+        const url =
+          `/api/music/stream?videoId=${encodeURIComponent(track.videoId)}` +
+          `&title=${encodeURIComponent(track.title)}` +
+          `&artist=${encodeURIComponent(track.artist)}` +
+          `&durationSec=${encodeURIComponent(String(Math.round(track.durationSec || 0)))}&v=4`;
+        const resp = await fetch(url, {signal: ac.signal});
+        clearTimeout(timer);
+        if (resp.ok) {
+          const data = (await resp.json()) as StreamResolution;
+          if (data?.mode) {
+            this.setBoundedCache(this.clientStreamCache, track.videoId, data, 80);
+            return data;
+          }
+        }
+      } catch {
+        // Silent fallback to YouTube IFrame engine
+      } finally {
+        this.inFlightStreams.delete(track.videoId);
+      }
+      return null;
+    })();
+
+    this.inFlightStreams.set(track.videoId, work);
+    return work;
+  }
+
+  /** Pre-resolves the next track's direct audio stream silently in the background for 0ms transitions. */
+  prefetchStream(track: Track | null | undefined): void {
+    if (!track || !isPlatformBrowser(this.platformId)) return;
+    if (this.clientStreamCache.has(track.videoId) || this.inFlightStreams.has(track.videoId)) {
+      return;
+    }
+    void this.resolveStream(track);
+  }
+
+  /**
+   * Finds oEmbed-verified playable YouTube mirror candidates for an embed-restricted
+   * or chart-indexed (`resolve:...`) song so playback never stalls on Error 100/101/150.
+   */
+  async resolvePlayableMirrors(track: Track, excludeIds: string[] = []): Promise<Track[]> {
+    if (!isPlatformBrowser(this.platformId) || !track?.title) return [];
+    const sortedExclude = [...new Set(excludeIds.filter(Boolean))].sort();
+    const key = `${track.artist.toLowerCase()}::${track.title.toLowerCase()}::${sortedExclude.join(',')}`;
+
+    const hit = this.clientPlayableCache.get(key);
+    if (hit) return hit;
+
+    const pending = this.inFlightPlayable.get(key);
+    if (pending) return pending;
+
+    const work = (async (): Promise<Track[]> => {
+      try {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 5500);
+        let url =
+          `/api/music/playable?videoId=${encodeURIComponent(track.videoId)}` +
+          `&title=${encodeURIComponent(track.title)}` +
+          `&artist=${encodeURIComponent(track.artist)}` +
+          `&durationSec=${encodeURIComponent(String(Math.round(track.durationSec || 0)))}`;
+        if (sortedExclude.length > 0) {
+          url += `&exclude=${encodeURIComponent(sortedExclude.join(','))}`;
+        }
+        const resp = await fetch(url, {signal: ac.signal});
+        clearTimeout(timer);
+        if (resp.ok) {
+          const data = (await resp.json()) as PlayableMirrorsResponse;
+          const candidates = data?.candidates ?? [];
+          if (candidates.length > 0) {
+            this.setBoundedCache(this.clientPlayableCache, key, candidates, 120);
+          }
+          return candidates;
+        }
+      } catch {
+        // Silent recovery fallback handled by caller
+      } finally {
+        this.inFlightPlayable.delete(key);
+      }
+      return [];
+    })();
+
+    this.inFlightPlayable.set(key, work);
+    return work;
+  }
+
+  /** Pre-resolves playable YouTube mirrors for lazy chart tracks silently in the background. */
+  prefetchPlayable(track: Track | null | undefined): void {
+    if (!track || !isPlatformBrowser(this.platformId)) return;
+    if (!track.videoId.startsWith('resolve:')) return;
+    void this.resolvePlayableMirrors(track);
+  }
+
+  /**
+   * Ultra-fast Apple Music–style instant autocomplete predictions (text completions +
+   * Artists with circular portraits + Songs with covers & Explicit badges + Albums).
+   */
+  async suggestSearch(query: string): Promise<SearchSuggestResponse | null> {
+    const trimmed = query.trim();
+    const key = trimmed.toLowerCase();
+
+    if (!trimmed) {
+      this.suggestAbort?.abort();
+      this.suggesting.set(false);
+      this.searchSuggest.set(null);
+      return null;
+    }
+
+    const cached = this.clientSuggestCache.get(key);
+    if (cached) {
+      this.searchSuggest.set(cached);
+      this.suggesting.set(false);
+      return cached;
+    }
+
+    if (!isPlatformBrowser(this.platformId)) return null;
+
+    this.suggestAbort?.abort();
+    const controller = new AbortController();
+    this.suggestAbort = controller;
+    this.suggesting.set(true);
+
+    try {
+      const resp = await fetch(`/api/music/suggest?q=${encodeURIComponent(trimmed)}`, {
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as SearchSuggestResponse;
+        if (controller.signal.aborted) return null;
+        this.setBoundedCache(this.clientSuggestCache, key, data, 120);
+        this.searchSuggest.set(data);
+        return data;
+      }
+    } catch (err) {
+      if ((err as {name?: string})?.name === 'AbortError') return null;
+    } finally {
+      if (this.suggestAbort === controller) {
+        this.suggesting.set(false);
+      }
     }
     return null;
   }
 
   /**
-   * Ultra-fast Apple Music structured search (Top Result, Verified Artists,
-   * Studio Albums, Playlists, Songs, Music Videos) with AbortController
-   * cancellation and 0ms client cache.
+   * Ultra-fast Apple Music structured search (Top Results grid, Verified Artists,
+   * Studio Albums, Playlists, Songs, Music Videos, and Shorts / Video Extracts) with
+   * AbortController cancellation and 0ms client cache.
    */
   async searchStructured(query: string): Promise<StructuredSearchResponse | null> {
     const trimmed = query.trim();
@@ -188,7 +418,7 @@ export class MusicEngine {
     this.loadingArtist.set(true);
 
     try {
-      let url = `/api/music/artist?name=${encodeURIComponent(trimmed)}`;
+      let url = `/api/music/artist?name=${encodeURIComponent(trimmed)}&v=2`;
       if (channelId) {
         url += `&channelId=${encodeURIComponent(channelId)}`;
       }

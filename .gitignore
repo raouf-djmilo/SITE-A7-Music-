@@ -42,6 +42,13 @@ testem.log
 /typings
 __screenshots__/
 
+# Firebase, Cloudflare & Rust
+.firebase/
+.wrangler/
+firebase-debug.log
+firestore-debug.log
+rust-engine/target/
+
 # System files
 .DS_Store
 Thumbs.db

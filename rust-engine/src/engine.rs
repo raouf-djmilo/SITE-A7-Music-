@@ -1,6 +1,8 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::response::Response;
 use dashmap::DashMap;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -8,11 +10,15 @@ use tokio::sync::{broadcast, RwLock, Semaphore};
 
 use crate::color_engine::derive_palette;
 use crate::cover_engine::{classify_video_source, CoverEngine};
+use crate::download_engine::DownloadEngine;
+use crate::img_proxy::ImgProxy;
 use crate::models::{
     AlbumDetailResponse, ArtistProfileResponse, CoverResolution, EditorialSpotlight,
-    HomeFeedResponse, PlaylistDetailResponse, RadioStation, Shelf, StructuredSearchResponse, Track,
+    HomeFeedResponse, PlaylistDetailResponse, RadioStation, SearchSuggestResponse, Shelf,
+    StreamResolution, StructuredSearchResponse, Track, VideoFormatsResponse,
 };
 use crate::search_engine::SearchEngine;
+use crate::stream_engine::StreamEngine;
 
 const CACHE_TTL: Duration = Duration::from_secs(600);
 const MAX_CACHE_ENTRIES: usize = 500;
@@ -22,24 +28,39 @@ pub struct MusicEngine {
     http: Client,
     covers: Arc<CoverEngine>,
     search_engine: Arc<SearchEngine>,
+    streams: Arc<StreamEngine>,
+    downloads: Arc<DownloadEngine>,
+    img_proxy: Arc<ImgProxy>,
     search_cache: DashMap<String, (Instant, Vec<Track>)>,
     in_flight: DashMap<String, broadcast::Sender<Vec<Track>>>,
     upstream_limit: Arc<Semaphore>,
     home_cache: Arc<RwLock<HomeFeedResponse>>,
+    started_at: Instant,
+    total_requests: AtomicU64,
+    active_requests: AtomicUsize,
 }
 
 impl MusicEngine {
     pub fn new() -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(6))
-            .pool_max_idle_per_host(32)
-            .tcp_keepalive(Duration::from_secs(60))
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-            .build()
-            .expect("failed to build reqwest HTTP client");
+        let http = crate::download_engine::apply_env_root_certs(
+            Client::builder()
+                .timeout(Duration::from_secs(6))
+                .pool_max_idle_per_host(32)
+                .tcp_keepalive(Duration::from_secs(60))
+                .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"),
+        )
+        .build()
+        .expect("failed to build reqwest HTTP client");
 
         let covers = Arc::new(CoverEngine::new(http.clone()));
         let search_engine = Arc::new(SearchEngine::new(http.clone(), Arc::clone(&covers)));
+        let streams = Arc::new(StreamEngine::new(http.clone()));
+        let downloads = Arc::new(DownloadEngine::new(
+            http.clone(),
+            Arc::clone(&search_engine),
+            Arc::clone(&streams),
+        ));
+        let img_proxy = Arc::new(ImgProxy::new(http.clone()));
         let home_cache = Arc::new(RwLock::new(build_home_feed(curated_tracks())));
 
         // Warm HD studio cover art for curated home tracks in background at startup
@@ -57,15 +78,144 @@ impl MusicEngine {
             http,
             covers,
             search_engine,
+            streams,
+            downloads,
+            img_proxy,
             search_cache: DashMap::with_capacity(128),
             in_flight: DashMap::new(),
             upstream_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM)),
             home_cache,
+            started_at: Instant::now(),
+            total_requests: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
         }
+    }
+
+    /// Background TTL cache reaper keeping RAM strictly flat under continuous multi-user load.
+    pub fn spawn_memory_reaper(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(120));
+            loop {
+                interval.tick().await;
+                engine
+                    .search_cache
+                    .retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+                engine.search_engine.evict_expired();
+                engine.streams.evict_expired();
+                engine.downloads.evict_expired();
+                engine.img_proxy.evict_expired();
+            }
+        });
+    }
+
+    pub fn track_request_start(&self) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn track_request_end(&self) {
+        self.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn uptime_sec(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn total_requests(&self) -> u64 {
+        self.total_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Relaxed)
     }
 
     pub fn cache_len(&self) -> usize {
         self.search_cache.len() + self.covers.cache_len() + self.search_engine.cache_len()
+    }
+
+    pub fn stream_cache_len(&self) -> usize {
+        self.streams.cache_len()
+    }
+
+    pub fn img_cache_bytes(&self) -> usize {
+        self.img_proxy.cached_bytes()
+    }
+
+    pub async fn is_stream_circuit_open(&self) -> bool {
+        self.streams.is_circuit_open().await
+    }
+
+    pub async fn resolve_stream(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        duration_sec: u32,
+    ) -> StreamResolution {
+        self.streams
+            .resolve_stream(video_id, title, artist, duration_sec)
+            .await
+    }
+
+    pub async fn proxy_image(
+        &self,
+        raw_url: &str,
+        color_mode: bool,
+        if_none_match: Option<&str>,
+    ) -> Response {
+        self.img_proxy
+            .fetch_image(raw_url, color_mode, if_none_match)
+            .await
+    }
+
+    pub async fn probe_video_formats(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        duration_sec: u32,
+    ) -> VideoFormatsResponse {
+        self.downloads
+            .probe_formats(video_id, title, artist, duration_sec)
+            .await
+    }
+
+    pub async fn download_audio(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        duration_sec: u32,
+        format: &str,
+        client_range: Option<&str>,
+    ) -> Response {
+        self.downloads
+            .download_audio(video_id, title, artist, duration_sec, format, client_range)
+            .await
+    }
+
+    pub async fn download_video(
+        &self,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        duration_sec: u32,
+        quality: &str,
+        itag: Option<u32>,
+        client_range: Option<&str>,
+    ) -> Response {
+        self.downloads
+            .download_video(
+                video_id,
+                title,
+                artist,
+                duration_sec,
+                quality,
+                itag,
+                client_range,
+            )
+            .await
     }
 
     pub async fn resolve_cover(
@@ -75,6 +225,10 @@ impl MusicEngine {
         artist: &str,
     ) -> CoverResolution {
         self.covers.resolve_cover(video_id, title, artist).await
+    }
+
+    pub async fn suggest_search(&self, query: &str) -> SearchSuggestResponse {
+        self.search_engine.suggest_search(query).await
     }
 
     pub async fn search_structured(&self, query: &str) -> StructuredSearchResponse {
@@ -377,6 +531,12 @@ fn curated_tracks() -> Vec<Track> {
             artist: artist.to_string(),
             channel_id: None,
             album: Some(album.to_string()),
+            album_id: None,
+            release_kind: if album.eq_ignore_ascii_case("single") {
+                Some("single".to_string())
+            } else {
+                Some("album".to_string())
+            },
             release_year: None,
             thumbnail: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
             duration_sec: sec,
@@ -454,7 +614,9 @@ fn extract_innertube_tracks(root: &Value, limit: usize) -> Vec<Track> {
                 title: title.to_string(),
                 artist: artist.to_string(),
                 channel_id,
-                album: Some("YouTube Music".to_string()),
+                album: None,
+                album_id: None,
+                release_kind: None,
                 release_year: None,
                 thumbnail: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
                 duration_sec,

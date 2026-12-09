@@ -1,0 +1,7 @@
+name = "a7-music-web"
+compatibility_date = "2025-11-01"
+pages_build_output_dir = "dist/app/browser"
+
+[vars]
+# Optional: when you later run rust-engine on a VPS, set this in Cloudflare Pages dashboard:
+# RUST_ENGINE_URL = "https://api.music.a7guide.click"

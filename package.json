@@ -1,15 +1,21 @@
 {
-  "name": "ai-studio-angular-app",
-  "version": "0.0.0",
+  "name": "a7-music-web",
+  "version": "1.0.0",
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
     "dev": "cross-env ng serve --port=3000 --host=0.0.0.0 --allowed-hosts=true ${DISABLE_HMR:+--live-reload=false}",
-    "build": "ng build",
+    "build": "ng build && node -e \"const fs=require('fs');if(!fs.existsSync('dist/app/browser/index.html')&&fs.existsSync('dist/app/browser/index.csr.html')){fs.copyFileSync('dist/app/browser/index.csr.html','dist/app/browser/index.html');}\"",
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
     "lint": "ng lint",
-    "serve:ssr:app": "node dist/app/server/server.mjs"
+    "serve:ssr:app": "node dist/app/server/server.mjs",
+    "cf:typecheck": "tsc -p functions/tsconfig.json --noEmit",
+    "cf:dev": "wrangler pages dev dist/app/browser --port=8788",
+    "cf:deploy": "npm run build && wrangler pages deploy dist/app/browser --project-name=a7-music-web --branch=main",
+    "rust:test": "cargo test --manifest-path rust-engine/Cargo.toml",
+    "rust:build": "cargo build --release --manifest-path rust-engine/Cargo.toml",
+    "rust:dev": "cargo run --release --manifest-path rust-engine/Cargo.toml"
   },
   "private": true,
   "dependencies": {
@@ -25,6 +31,8 @@
     "@angular/ssr": "^21.0.0",
     "@google/genai": "^2.4.0",
     "express": "^5.1.0",
+    "firebase": "^13.4.0",
+    "hls.js": "^1.7.4",
     "motion": "^12.23.24",
     "rxjs": "~7.8.0",
     "tslib": "^2.3.0"
@@ -33,6 +41,7 @@
     "@angular/build": "^21.0.0",
     "@angular/cli": "^21.0.0",
     "@angular/compiler-cli": "^21.0.0",
+    "@cloudflare/workers-types": "^5.20261202.1",
     "@tailwindcss/postcss": "^4.1.12",
     "@types/express": "^5.0.1",
     "@types/node": "^20.17.19",
@@ -44,6 +53,7 @@
     "tailwindcss": "^4.1.12",
     "typescript": "~5.9.2",
     "typescript-eslint": "8.47.0",
-    "vitest": "^4.0.0"
+    "vitest": "^4.0.0",
+    "wrangler": "^4.171.0"
   }
 }
