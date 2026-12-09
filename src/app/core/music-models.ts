@@ -113,6 +113,15 @@ export interface StreamResolution {
   latencyMs: number;
 }
 
+export interface DirectInlineVideoInfo {
+  videoId: string;
+  hlsUrl: string | null;
+  mp4Url: string | null;
+  qualityLabel: string;
+  codec: string;
+  expiresAtMs: number;
+}
+
 export interface PlayableMirrorsResponse {
   videoId: string;
   query: string;
@@ -120,6 +129,9 @@ export interface PlayableMirrorsResponse {
   embeddableCount: number;
   latencyMs: number;
   cached: boolean;
+  directVideo?: DirectInlineVideoInfo | null;
+  directVideoReason?: string | null;
+  audioStream?: StreamResolution | null;
 }
 
 export interface MoodMixCard {

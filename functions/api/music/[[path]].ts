@@ -1,7 +1,9 @@
 import {handleMusicApiRequest} from '../../../src/music-api-core';
+import {API_SECURITY_HEADERS, verifyApiCallerGuard} from '../../../src/features/shared/apiSecurity';
 
 interface Env {
   RUST_ENGINE_URL?: string;
+  DOWNLOAD_PROXY_SECRET?: string;
 }
 
 const ALLOWED_EDGE_CACHE_PATHS = new Set([
@@ -21,57 +23,33 @@ const ALLOWED_EDGE_CACHE_PATHS = new Set([
   '/api/music/img',
 ]);
 
-function isAllowedClientHost(hostname: string, reqHost: string): boolean {
-  const h = hostname.toLowerCase();
-  const r = reqHost.toLowerCase();
-  return (
-    h === r ||
-    h === 'music.a7guide.click' ||
-    h.endsWith('.a7guide.click') ||
-    h.endsWith('.pages.dev') ||
-    h === 'localhost' ||
-    h === '127.0.0.1'
-  );
-}
-
-function passesOriginGuard(request: Request, reqUrl: URL): boolean {
-  const origin = request.headers.get('origin');
-  if (origin) {
-    try {
-      return isAllowedClientHost(new URL(origin).hostname, reqUrl.hostname);
-    } catch {
-      return false;
-    }
-  }
-  const referer = request.headers.get('referer');
-  if (referer) {
-    try {
-      return isAllowedClientHost(new URL(referer).hostname, reqUrl.hostname);
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
 export const onRequest: PagesFunction<Env> = async (context) => {
   const {request, env} = context;
   const url = new URL(request.url);
   const cleanPath = url.pathname.replace(/\/+$/, '');
 
-  // Enforce Origin/Referer protection BEFORE serving from Edge Cache
-  if (request.method === 'GET' && !passesOriginGuard(request, url)) {
-    return new Response(JSON.stringify({error: 'Forbidden origin'}), {
-      status: 403,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
+  // Enforce strict Origin + Sec-Fetch-Site + Anti-Bot guard BEFORE serving from Edge Cache
+  const callerCheck = verifyApiCallerGuard(request);
+  if (!callerCheck.ok) {
+    return new Response(
+      JSON.stringify({error: 'Forbidden origin', code: callerCheck.reason || 'ORIGIN_NOT_ALLOWED'}),
+      {
+        status: 403,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...API_SECURITY_HEADERS,
+        },
       },
-    });
+    );
   }
+
+  // Never share Edge Cache entries when caller-bound signed stream URLs are included
+  const hasCallerBoundStreams = url.searchParams.get('includeStreams') === '1';
 
   const canEdgeCache =
     request.method === 'GET' &&
+    !hasCallerBoundStreams &&
     ALLOWED_EDGE_CACHE_PATHS.has(cleanPath) &&
     typeof caches !== 'undefined' &&
     Boolean((caches as unknown as {default?: Cache}).default);
@@ -98,6 +76,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
   const response = await handleMusicApiRequest(request, {
     rustEngineUrl: env.RUST_ENGINE_URL,
+    downloadProxySecret: env.DOWNLOAD_PROXY_SECRET,
   });
 
   if (edgeCache && cacheKey && response.status === 200) {

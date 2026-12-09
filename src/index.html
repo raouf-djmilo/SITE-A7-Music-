@@ -21,11 +21,12 @@
     <meta name="theme-color" content="#050507" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://music.a7guide.click/" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="A7 Music" />
-    <link rel="icon" type="image/png" href="/app-icon.png" />
-    <link rel="apple-touch-icon" href="/app-icon.png" />
+    <link rel="icon" type="image/png" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -128,7 +129,7 @@
         }
       }
       /* Zero-FOUC Guards: hidden stage & popups NEVER flash before external styles settle */
-      .a7-stage-shell:not(.a7-stage-open) {
+      .a7-stage-shell:not(.a7-stage-open):not(.a7-stage-floating):not(.a7-stage-media-live) {
         opacity: 0 !important;
         visibility: hidden !important;
         pointer-events: none !important;

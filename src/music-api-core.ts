@@ -9,6 +9,16 @@ import {
   createFragmentedMp4MuxResponse,
   createStandardM4aFromDashResponse,
 } from './mp4-stream-muxer';
+import {
+  fetchInnerTubePlayerData,
+  type InnerTubePlayerResult,
+} from './features/downloads/core/musicMatcher';
+import {
+  selectBestInlineH264Variant,
+  type RawStreamCandidate,
+} from './features/downloads/core/qualityRanker';
+import {assertAllowedMediaUrl, signStreamGrant} from './features/downloads/core/urlSecurity';
+import {computeClientFingerprint} from './features/shared/apiSecurity';
 
 const IS_WORKERS_RUNTIME =
   typeof (globalThis as {WebSocketPair?: unknown}).WebSocketPair !== 'undefined';
@@ -6115,6 +6125,204 @@ function buildHomeFeed() {
 
 export interface MusicApiOptions {
   rustEngineUrl?: string;
+  downloadProxySecret?: string;
+}
+
+export interface DirectInlineVideoInfo {
+  videoId: string;
+  hlsUrl: string | null;
+  mp4Url: string | null;
+  qualityLabel: string;
+  codec: string;
+  expiresAtMs: number;
+}
+
+const INLINE_VIDEO_PROBE_TTL_MS = 4 * 60 * 1000;
+const MAX_INLINE_VIDEO_PROBE_CACHE = 80;
+const inlineVideoProbeCache = new Map<string, {ts: number; results: InnerTubePlayerResult[]}>();
+const inFlightInlineVideoProbes = new SafeInFlightMap<InnerTubePlayerResult[]>();
+
+async function probeInnerTubeInlineVideoCached(
+  videoId: string,
+  signal?: AbortSignal,
+): Promise<{results: InnerTubePlayerResult[]; reason: string}> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return {results: [], reason: 'invalid_video_id'};
+  }
+
+  const hit = inlineVideoProbeCache.get(videoId);
+  if (hit && Date.now() - hit.ts < INLINE_VIDEO_PROBE_TTL_MS) {
+    return {results: hit.results, reason: 'cached'};
+  }
+
+  const pending = inFlightInlineVideoProbes.get(videoId);
+  if (pending) {
+    const res = await pending;
+    return {results: res, reason: res.length > 0 ? 'in_flight_ok' : 'in_flight_empty'};
+  }
+
+  let failureReason = 'innertube_empty';
+  const work = (async (): Promise<InnerTubePlayerResult[]> => {
+    try {
+      const {results, lastStatus, lastReason} = await fetchInnerTubePlayerData(videoId, {
+        preferInlineVideo: true,
+        signal,
+      });
+      const usable = results.filter((r) => Boolean(r.hlsManifestUrl) || r.formats.length > 0);
+      if (usable.length > 0) {
+        if (inlineVideoProbeCache.size >= MAX_INLINE_VIDEO_PROBE_CACHE) {
+          const oldest = inlineVideoProbeCache.keys().next().value;
+          if (oldest !== undefined) inlineVideoProbeCache.delete(oldest);
+        }
+        inlineVideoProbeCache.set(videoId, {ts: Date.now(), results: usable});
+        return usable;
+      }
+      failureReason = lastStatus
+        ? `innertube:${lastStatus}${lastReason ? ` (${lastReason.slice(0, 64)})` : ''}`
+        : 'innertube:no_inline_h264_or_hls';
+      return [];
+    } catch (err) {
+      failureReason = `innertube:exception:${err instanceof Error ? err.message.slice(0, 48) : 'unknown'}`;
+      return [];
+    } finally {
+      inFlightInlineVideoProbes.delete(videoId);
+    }
+  })();
+
+  inFlightInlineVideoProbes.set(videoId, work);
+  const results = await work;
+  return {
+    results,
+    reason: results.length > 0 ? 'ok' : failureReason,
+  };
+}
+
+async function probeAndSignDirectInlineVideo(
+  videoId: string,
+  clientFp: string,
+  fileName: string,
+  downloadProxySecret?: string,
+  signal?: AbortSignal,
+): Promise<{directVideo: DirectInlineVideoInfo | null; reason: string}> {
+  const probed = await probeInnerTubeInlineVideoCached(videoId, signal);
+  const players = probed.results;
+  if (players.length === 0) {
+    return {directVideo: null, reason: probed.reason};
+  }
+
+  let hlsUrl: string | null = null;
+  let mp4Url: string | null = null;
+  let qualityLabel = '720p';
+  let codec = 'H.264';
+
+  const ttlSeconds = 300;
+  const expiresAtMs = Date.now() + ttlSeconds * 1000;
+
+  const hlsOwner = players.find((p) => Boolean(p.hlsManifestUrl));
+  if (hlsOwner?.hlsManifestUrl) {
+    try {
+      assertAllowedMediaUrl(hlsOwner.hlsManifestUrl);
+      const hlsToken = await signStreamGrant(
+        {
+          mode: 'hls_video',
+          url: hlsOwner.hlsManifestUrl,
+          headers: {
+            userAgent: hlsOwner.userAgent,
+            referer: 'https://www.youtube.com/',
+            origin: 'https://www.youtube.com',
+          },
+          mimeType: 'application/vnd.apple.mpegurl',
+          fileName: fileName || 'A7 Music Video',
+          ext: 'm3u8',
+          codecLabel: 'H.264 HLS',
+          fp: clientFp,
+        },
+        ttlSeconds,
+        downloadProxySecret,
+      );
+      hlsUrl = `/api/downloads/stream?token=${encodeURIComponent(hlsToken)}&inline=1`;
+      codec = 'H.264 HLS';
+    } catch {
+      // Ignore non-allowlisted HLS manifest
+    }
+  }
+
+  const rawProgressive: RawStreamCandidate[] = [];
+  for (const player of players) {
+    const headers = {
+      userAgent: player.userAgent,
+      referer: 'https://www.youtube.com/',
+      origin: 'https://www.youtube.com',
+    };
+    for (const fmt of player.formats) {
+      if (!fmt.url || !fmt.mimeType) continue;
+      const baseMime = fmt.mimeType.split(';')[0].trim().toLowerCase();
+      const codecsMatch = fmt.mimeType.match(/codecs="([^"]+)"/i);
+      rawProgressive.push({
+        id: `yt-prog-${player.clientName}-${fmt.itag ?? rawProgressive.length}`,
+        itag: fmt.itag,
+        url: fmt.url,
+        mimeType: baseMime,
+        codecs: codecsMatch?.[1],
+        width: fmt.width,
+        height: fmt.height,
+        fps: fmt.fps,
+        bitrateBps: fmt.bitrate ?? fmt.averageBitrate,
+        contentLength: fmt.contentLength ? Number.parseInt(fmt.contentLength, 10) || 0 : 0,
+        hasVideo: baseMime.startsWith('video/'),
+        hasAudio: true,
+        qualityLabel: fmt.qualityLabel,
+        headers,
+        source: `innertube:${player.clientName}`,
+      });
+    }
+  }
+
+  const inlineMp4 = selectBestInlineH264Variant(rawProgressive);
+  if (inlineMp4?.url) {
+    try {
+      assertAllowedMediaUrl(inlineMp4.url);
+      const mp4Token = await signStreamGrant(
+        {
+          mode: 'passthrough',
+          url: inlineMp4.url,
+          headers: inlineMp4.headers,
+          mimeType: 'video/mp4',
+          fileName: fileName || 'A7 Music Video',
+          ext: 'mp4',
+          codecLabel: inlineMp4.codec,
+          fp: clientFp,
+        },
+        ttlSeconds,
+        downloadProxySecret,
+      );
+      mp4Url = `/api/downloads/stream?token=${encodeURIComponent(mp4Token)}&inline=1`;
+      qualityLabel = inlineMp4.qualityLabel || qualityLabel;
+      codec = hlsUrl ? 'H.264 HLS / MP4' : 'H.264 MP4';
+    } catch {
+      // Ignore signing failure on progressive stream
+    }
+  }
+
+  if (!hlsUrl && !mp4Url) {
+    return {
+      directVideo: null,
+      reason: `no_signed_h264_or_hls (clients=${players.map((p) => p.clientName).join(',')})`,
+    };
+  }
+
+  const streamKind = hlsUrl && mp4Url ? 'hls+mp4' : hlsUrl ? 'hls' : 'mp4';
+  return {
+    directVideo: {
+      videoId,
+      hlsUrl,
+      mp4Url,
+      qualityLabel,
+      codec,
+      expiresAtMs,
+    },
+    reason: `ok:${streamKind} (${players.map((p) => p.clientName).join(',')})`,
+  };
 }
 
 interface StreamResolution {
@@ -6726,6 +6934,74 @@ async function checkYoutubeEmbeddable(videoId: string): Promise<boolean> {
   }
 }
 
+const FAN_LYRICS_KEYWORDS = [
+  'lyrics',
+  'lyric video',
+  'lyric',
+  'كلمات',
+  'بالكلمات',
+  'paroles',
+  'avec paroles',
+  'sous-titres',
+  'subtitles',
+  'traduction',
+  'karaoke',
+  'slowed',
+  'reverb',
+  'nightcore',
+  'sped up',
+  'speed up',
+  'fan made',
+  'fan video',
+  'amv',
+  'letra',
+  'letras',
+];
+
+const OFFICIAL_VIDEO_TITLE_RE =
+  /\b(official\s+music\s+video|official\s+video|clip\s+officiel|video\s+oficial|videoclip\s+oficial|official\s+mv|music\s+video)\b|فيديو\s*كليب|كليب\s*رسمي|فيديو\s*رسمي/i;
+
+const OFFICIAL_AUDIO_ONLY_RE =
+  /\b(official\s+audio|audio\s+officiel|full\s+audio|audio\s+only|\(audio\)|\[audio\])\b/i;
+
+function isFanLyricsTitle(rawTitle: string, origNorm: string): boolean {
+  const lower = rawTitle.toLowerCase();
+  const norm = normalizeText(rawTitle);
+  for (const kw of FAN_LYRICS_KEYWORDS) {
+    const isArabic = /[\u0600-\u06FF]/.test(kw);
+    const matchesCand = isArabic ? lower.includes(kw) : hasWholeWordOrPhrase(norm, kw);
+    const matchesOrig = isArabic ? origNorm.includes(kw) : hasWholeWordOrPhrase(origNorm, kw);
+    if (matchesCand && !matchesOrig) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOfficialArtistChannelMatch(candArtistRaw: string, targetArtist: string): boolean {
+  if (!candArtistRaw || !targetArtist) return false;
+  const cleanChannel = normalizeText(
+    candArtistRaw
+      .replace(/\s*-\s*topic$/i, '')
+      .replace(/vevo$/i, '')
+      .replace(/\b(official|officiel|officielle|music|tv|channel|records)\b/gi, ' '),
+  );
+  const cleanTarget = normalizeText(stripFeaturedClause(targetArtist));
+  if (!cleanChannel || !cleanTarget) return false;
+  if (cleanChannel === cleanTarget) return true;
+  if (cleanTarget.length >= 4 && (cleanChannel.includes(cleanTarget) || cleanTarget.includes(cleanChannel))) {
+    return true;
+  }
+  const targetTokens = tokenize(cleanTarget);
+  const chanTokens = tokenize(cleanChannel);
+  if (targetTokens.size === 0 || chanTokens.size === 0) return false;
+  let hits = 0;
+  for (const tok of targetTokens) {
+    if (chanTokens.has(tok)) hits++;
+  }
+  return hits / targetTokens.size >= 0.75;
+}
+
 function scorePlayableMirror(
   cand: TrackItem,
   targetTitle: string,
@@ -6733,25 +7009,31 @@ function scorePlayableMirror(
   rawTargetTitle: string,
   targetDurSec: number,
   excludeSet: Set<string>,
-): number {
-  if (!cand.videoId || excludeSet.has(cand.videoId)) return -9999;
-  if (cand.durationSec > 0 && (cand.durationSec < 45 || cand.durationSec > 660)) return -9999;
+  purpose: 'audio' | 'video' = 'audio',
+): {score: number; isFanLyrics: boolean; isOfficialVideo: boolean} {
+  if (!cand.videoId || excludeSet.has(cand.videoId)) {
+    return {score: -9999, isFanLyrics: false, isOfficialVideo: false};
+  }
+  if (cand.durationSec > 0 && (cand.durationSec < 45 || cand.durationSec > 660)) {
+    return {score: -9999, isFanLyrics: false, isOfficialVideo: false};
+  }
 
   const candTitleRaw = cand.title ?? '';
   const candArtistRaw = cand.artist ?? '';
   const candTitleNorm = normalizeText(candTitleRaw);
   const origNorm = normalizeText(`${rawTargetTitle} ${targetArtist}`);
+  const fanLyrics = isFanLyricsTitle(candTitleRaw, origNorm);
 
   // Reject covers/remixes/slowed/live versions unless requested
   for (const kw of MIRROR_BAD_KEYWORDS) {
     if (hasWholeWordOrPhrase(candTitleNorm, kw) && !hasWholeWordOrPhrase(origNorm, kw)) {
-      return -9999;
+      return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
     }
   }
 
   // Reject artist prefix collisions (e.g. DJ Khaled vs Khaled)
   if (targetArtist && hasArtistPrefixCollision(targetArtist, `${candTitleRaw} ${candArtistRaw}`)) {
-    return -9999;
+    return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
   }
 
   // Duration sanity check when duration is known
@@ -6759,11 +7041,20 @@ function scorePlayableMirror(
   if (targetDurSec > 45 && cand.durationSec > 45) {
     const diff = Math.abs(cand.durationSec - targetDurSec);
     if (diff > Math.max(45, targetDurSec * 0.35)) {
-      return -9999;
+      return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
     }
-    if (diff <= 10) durScore = 85;
-    else if (diff <= 22) durScore = 50;
-    else durScore = 15;
+    if (purpose === 'video') {
+      // Official video mode: tight ±8s sync match gets highest priority
+      if (diff <= 8) durScore = 145;
+      else if (diff <= 16) durScore = 75;
+      else if (diff <= 28) durScore = 25;
+      else durScore = -20;
+    } else {
+      if (diff <= 8) durScore = 95;
+      else if (diff <= 16) durScore = 60;
+      else if (diff <= 26) durScore = 25;
+      else durScore = 5;
+    }
   }
 
   const artistTokens = tokenize(stripFeaturedClause(targetArtist));
@@ -6784,10 +7075,14 @@ function scorePlayableMirror(
     }
     titleCoverage = hits / effectiveTitleTokens.size;
     const minReq = effectiveTitleTokens.size <= 3 ? 0.72 : 0.6;
-    if (titleCoverage < minReq) return -9999;
+    if (titleCoverage < minReq) {
+      return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
+    }
   } else {
     const cleanTargetNorm = normalizeText(stripFeaturedClause(targetTitle));
-    if (!cleanTargetNorm || !candTitleNorm.includes(cleanTargetNorm)) return -9999;
+    if (!cleanTargetNorm || !candTitleNorm.includes(cleanTargetNorm)) {
+      return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
+    }
     titleCoverage = 1;
   }
 
@@ -6803,7 +7098,7 @@ function scorePlayableMirror(
       // Allow only if exact multi-word song phrase matches cleanly
       const purePhrase = normalizeText(stripFeaturedClause(targetTitle));
       if (purePhrase.length < 6 || !candTitleNorm.includes(purePhrase)) {
-        return -9999;
+        return {score: -9999, isFanLyrics: fanLyrics, isOfficialVideo: false};
       }
     }
     artistScore = Math.round(artistCoverage * 110);
@@ -6813,27 +7108,62 @@ function scorePlayableMirror(
 
   const lowerTitle = candTitleRaw.toLowerCase();
   const lowerArtist = candArtistRaw.toLowerCase();
+  const isTopic = cand.sourceKind === 'art_track' || lowerArtist.includes(' - topic');
+  const isVevo = lowerArtist.includes('vevo');
+  const channelMatchesArtist = isOfficialArtistChannelMatch(candArtistRaw, targetArtist);
+  const hasOfficialVideoTitle = OFFICIAL_VIDEO_TITLE_RE.test(candTitleRaw);
+  const isAudioOnlyTitle = OFFICIAL_AUDIO_ONLY_RE.test(candTitleRaw);
+  const isOfficialVideo =
+    !fanLyrics &&
+    !isTopic &&
+    !isAudioOnlyTitle &&
+    (hasOfficialVideoTitle ||
+      cand.sourceKind === 'official_video' ||
+      isVevo ||
+      channelMatchesArtist);
 
-  // Boost highly embeddable Audio / Topic / Lyrics mirrors over embed-restricted VEVO music videos
-  if (cand.sourceKind === 'art_track' || lowerArtist.includes(' - topic')) {
-    score += 55;
-  }
-  if (
-    lowerTitle.includes('official audio') ||
-    lowerTitle.includes('(audio)') ||
-    lowerTitle.includes('[audio]') ||
-    lowerTitle.includes('lyrics') ||
-    lowerTitle.includes('lyric') ||
-    lowerTitle.includes('paroles')
-  ) {
-    score += 48;
-  }
-  if (
-    lowerTitle.includes('official video') ||
-    lowerTitle.includes('official music video') ||
-    lowerTitle.includes('clip officiel')
-  ) {
-    score -= 12;
+  if (purpose === 'video') {
+    // Strictly prioritize Official Music Videos & Official Artist Channels over fan uploads
+    if (channelMatchesArtist && !isTopic) {
+      score += 165;
+    }
+    if (isVevo) {
+      score += 135;
+    }
+    if (hasOfficialVideoTitle) {
+      score += 130;
+    }
+    if (cand.sourceKind === 'official_video') {
+      score += 65;
+    }
+    if (lowerTitle.includes('official visualizer') || lowerTitle.includes('visualizer')) {
+      score += 35;
+    }
+    if (isTopic || isAudioOnlyTitle) {
+      // Static audio/topic videos are acceptable only as a fallback when no real clip exists
+      score -= 45;
+    }
+    if (fanLyrics) {
+      // Heavy penalty against unofficial fan lyrics/paroles/كلمات channels (e.g. Rikos dz lyrics)
+      score -= 320;
+    }
+  } else {
+    // Audio fallback mode: prioritize official Art Track / Topic / Official Audio first
+    if (isTopic) {
+      score += 70;
+    }
+    if (isAudioOnlyTitle) {
+      score += 52;
+    }
+    if (channelMatchesArtist) {
+      score += 45;
+    }
+    if (hasOfficialVideoTitle) {
+      score += 15;
+    }
+    if (fanLyrics) {
+      score -= 25;
+    }
   }
 
   const purePhrase = normalizeText(stripFeaturedClause(targetTitle));
@@ -6841,7 +7171,7 @@ function scorePlayableMirror(
     score += 65;
   }
 
-  return score;
+  return {score, isFanLyrics: fanLyrics, isOfficialVideo};
 }
 
 async function resolvePlayableMirrorsSmart(
@@ -6850,6 +7180,7 @@ async function resolvePlayableMirrorsSmart(
   rawArtist: string,
   durationSec: number,
   excludeIds: string[],
+  purpose: 'audio' | 'video' = 'audio',
 ): Promise<PlayableMirrorsResponse> {
   const started = Date.now();
   const identity = extractMusicIdentity(rawTitle, rawArtist);
@@ -6860,7 +7191,7 @@ async function resolvePlayableMirrorsSmart(
     : rawCleanArtist;
 
   const excludeSet = new Set<string>(excludeIds);
-  if (/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+  if (purpose === 'audio' && /^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     excludeSet.add(videoId);
   }
 
@@ -6869,7 +7200,7 @@ async function resolvePlayableMirrorsSmart(
       ? `${cleanArtist} ${cleanTitle}`
       : cleanTitle;
 
-  const cacheKey = `${baseQuery.toLowerCase()}::${[...excludeSet].sort().join(',')}`;
+  const cacheKey = `${purpose}::${baseQuery.toLowerCase()}::${Math.round(durationSec / 4)}::${[...excludeSet].sort().join(',')}`;
   const hit = playableCache.get(cacheKey);
   if (hit && Date.now() - hit.ts < hit.ttl) {
     return {...hit.data, cached: true, latencyMs: Date.now() - started};
@@ -6889,40 +7220,65 @@ async function resolvePlayableMirrorsSmart(
         };
       }
 
-      // Parallel search across Audio/Topic and Lyrics mirrors for maximum web embeddability
-      const [audioRes, lyricsRes] = await Promise.all([
-        fetchYoutubeEntities(`${baseQuery} official audio`).catch(() => ({
-          songs: [] as TrackItem[],
-          channels: [],
-          playlists: [],
-        })),
-        fetchYoutubeEntities(`${baseQuery} lyrics`).catch(() => ({
-          songs: [] as TrackItem[],
-          channels: [],
-          playlists: [],
-        })),
-      ]);
+      // Parallel targeted search: Official Music Video / Clip Officiel in video mode; Official Audio in audio mode
+      const [primaryRes, secondaryRes] =
+        purpose === 'video'
+          ? await Promise.all([
+              fetchYoutubeEntities(`${baseQuery} official music video`).catch(() => ({
+                songs: [] as TrackItem[],
+                channels: [],
+                playlists: [],
+              })),
+              fetchYoutubeEntities(`${baseQuery} clip officiel`).catch(() => ({
+                songs: [] as TrackItem[],
+                channels: [],
+                playlists: [],
+              })),
+            ])
+          : await Promise.all([
+              fetchYoutubeEntities(`${baseQuery} official audio`).catch(() => ({
+                songs: [] as TrackItem[],
+                channels: [],
+                playlists: [],
+              })),
+              fetchYoutubeEntities(baseQuery).catch(() => ({
+                songs: [] as TrackItem[],
+                channels: [],
+                playlists: [],
+              })),
+            ]);
 
       const merged = new Map<string, TrackItem>();
-      for (const s of [...audioRes.songs, ...lyricsRes.songs]) {
+      for (const s of [...primaryRes.songs, ...secondaryRes.songs]) {
         if (s.videoId && !excludeSet.has(s.videoId) && !merged.has(s.videoId)) {
           merged.set(s.videoId, s);
         }
       }
 
       const rankPool = (pool: Iterable<TrackItem>) => {
-        const out: {score: number; track: TrackItem}[] = [];
+        const out: {
+          score: number;
+          track: TrackItem;
+          isFanLyrics: boolean;
+          isOfficialVideo: boolean;
+        }[] = [];
         for (const cand of pool) {
-          const score = scorePlayableMirror(
+          const evalRes = scorePlayableMirror(
             cand,
             cleanTitle,
             cleanArtist,
             rawTitle,
             durationSec,
             excludeSet,
+            purpose,
           );
-          if (score >= 150) {
-            out.push({score, track: cand});
+          if (evalRes.score >= 120) {
+            out.push({
+              score: evalRes.score,
+              track: cand,
+              isFanLyrics: evalRes.isFanLyrics,
+              isOfficialVideo: evalRes.isOfficialVideo,
+            });
           }
         }
         out.sort((a, b) => b.score - a.score);
@@ -6931,8 +7287,9 @@ async function resolvePlayableMirrorsSmart(
 
       let scored = rankPool(merged.values());
 
-      // Fallback broader query for regional/Arabic/French songs when strict audio/lyrics yield few results
-      if (scored.length < 3) {
+      // Broad fallback query for regional/Arabic/French songs when strict queries yield few official matches
+      const hasStrongOfficial = scored.some((x) => x.isOfficialVideo && !x.isFanLyrics);
+      if (scored.length < 3 || (purpose === 'video' && !hasStrongOfficial)) {
         const broadRes = await fetchYoutubeEntities(baseQuery).catch(() => ({
           songs: [] as TrackItem[],
           channels: [],
@@ -6946,8 +7303,43 @@ async function resolvePlayableMirrorsSmart(
         scored = rankPool(merged.values());
       }
 
-      // Parallel oEmbed verification on top 6 candidates to confirm YouTube allows web embedding
+      // In video mode, strictly drop unofficial fan-lyrics videos whenever ANY clean/official candidate exists
+      if (purpose === 'video') {
+        const officialOnly = scored.filter((x) => x.isOfficialVideo && !x.isFanLyrics);
+        const nonFanLyrics = scored.filter((x) => !x.isFanLyrics);
+        if (officialOnly.length > 0) {
+          scored = [...officialOnly, ...nonFanLyrics.filter((x) => !x.isOfficialVideo)];
+        } else if (nonFanLyrics.length > 0) {
+          scored = nonFanLyrics;
+        }
+      }
+
       const topProbe = scored.slice(0, 6);
+      if (purpose === 'video') {
+        // Primary video stage uses direct H.264 HTML5 <video>, so NEVER demote an Official Music Video
+        // below an unofficial upload due to YouTube iframe embed restrictions (VEVO Error 150).
+        const finalCandidates = topProbe.map((entry) => entry.track).slice(0, 5);
+        const result: PlayableMirrorsResponse = {
+          videoId,
+          query: baseQuery,
+          candidates: finalCandidates,
+          embeddableCount: finalCandidates.length,
+          latencyMs: Date.now() - started,
+          cached: false,
+        };
+        if (playableCache.size >= MAX_PLAYABLE_CACHE) {
+          const oldest = playableCache.keys().next().value;
+          if (oldest !== undefined) playableCache.delete(oldest);
+        }
+        playableCache.set(cacheKey, {
+          ts: Date.now(),
+          ttl: finalCandidates.length > 0 ? PLAYABLE_CACHE_TTL_MS : PLAYABLE_NEG_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+
+      // Audio iframe fallback: parallel oEmbed verification on top 6 candidates to confirm web embedding
       const embedChecks = await Promise.all(
         topProbe.map(async (entry) => ({
           entry,
@@ -9001,6 +9393,9 @@ export async function handleMusicApiRequest(
     const videoId = (sp.get('videoId') ?? '').trim();
     const title = (sp.get('title') ?? '').trim();
     const artist = (sp.get('artist') ?? '').trim();
+    const purpose: 'audio' | 'video' =
+      (sp.get('purpose') ?? '').trim().toLowerCase() === 'video' ? 'video' : 'audio';
+    const includeStreams = sp.get('includeStreams') === '1';
     const durRaw = sp.has('durationSec') ? Number.parseInt(sp.get('durationSec') ?? '0', 10) : 0;
     const durationSec = Number.isNaN(durRaw) ? 0 : Math.max(0, Math.min(durRaw, 3600));
     const excludeRaw = (sp.get('exclude') ?? '').trim();
@@ -9020,7 +9415,46 @@ export async function handleMusicApiRequest(
       artist,
       durationSec,
       excludeIds,
+      purpose,
     );
+
+    if (includeStreams) {
+      const targetVideoId =
+        resolved.candidates[0]?.videoId ||
+        (/^[a-zA-Z0-9_-]{11}$/.test(videoId) ? videoId : '');
+      const clientFp = await computeClientFingerprint(request);
+      const safeLabel = [artist, title].filter(Boolean).join(' - ') || 'A7 Music Video';
+
+      const [directResult, audioStream] = await Promise.all([
+        targetVideoId
+          ? probeAndSignDirectInlineVideo(
+              targetVideoId,
+              clientFp,
+              safeLabel,
+              options?.downloadProxySecret,
+              request.signal,
+            ).catch(() => ({directVideo: null, reason: 'probe_rejected'}))
+          : Promise.resolve({directVideo: null, reason: 'no_target_video_id'}),
+        resolveStreamSmart(
+          /^[a-zA-Z0-9_-]{11}$/.test(videoId) ? videoId : targetVideoId,
+          title,
+          artist,
+          durationSec,
+        ).catch(() => null),
+      ]);
+
+      // Signed stream URLs are IP+UA-bound (`clientFp`), so NEVER allow shared/edge caching.
+      return jsonResponse(
+        {
+          ...resolved,
+          directVideo: directResult.directVideo,
+          directVideoReason: directResult.reason,
+          audioStream,
+        },
+        'private, no-store',
+      );
+    }
+
     const cacheHeader =
       resolved.candidates.length > 0
         ? 'public, max-age=600, s-maxage=3600, stale-while-revalidate=7200'

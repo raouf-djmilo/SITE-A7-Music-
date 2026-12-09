@@ -1,6 +1,7 @@
 {
   "version": 1,
   "include": [
+    "/api/downloads/*",
     "/api/music/*",
     "/__/auth/*",
     "/__/firebase/*"

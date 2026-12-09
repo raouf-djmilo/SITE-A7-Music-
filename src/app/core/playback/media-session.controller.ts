@@ -12,13 +12,40 @@ export interface MediaSessionHandlers {
   onSeekDelta: (deltaSec: number) => void;
 }
 
+export interface AutoPipActionDetails extends MediaSessionActionDetails {
+  /** Chrome 142+ / Edge 156+ reason such as 'contentoccluded' or 'tabswitch' */
+  reason?: string;
+}
+
 /**
- * Isolated OS Media Session Bridge (Windows Media Flyout, macOS Now Playing, iOS/Android Lock Screen).
+ * Isolated OS Media Session Bridge (Windows Media Flyout, macOS Now Playing, iOS/Android Lock Screen,
+ * and Chrome 142+ / Edge 156+ Automatic Picture-in-Picture).
  */
 @Injectable({providedIn: 'root'})
 export class MediaSessionController {
   private readonly platformId = inject(PLATFORM_ID);
   private lastPositionSyncTs = 0;
+  private enterPipHandler: ((details?: AutoPipActionDetails) => void) | null = null;
+
+  /**
+   * Registers the standard `enterpictureinpicture` Media Session action handler.
+   * Chrome 134–142+ & Edge 156+ invoke this handler (with `details.reason === 'contentoccluded'`)
+   * to show the one-time Auto-PiP permission prompt and auto-float video when switching tabs.
+   */
+  setPictureInPictureHandler(handler: ((details?: AutoPipActionDetails) => void) | null): void {
+    this.enterPipHandler = handler;
+    if (!isPlatformBrowser(this.platformId) || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.setActionHandler(
+        'enterpictureinpicture' as MediaSessionAction,
+        handler
+          ? (details: MediaSessionActionDetails) => handler(details as AutoPipActionDetails)
+          : null,
+      );
+    } catch {
+      // Action not supported in Safari/Firefox — safe no-op
+    }
+  }
 
   updateMetadata(track: Track, handlers: MediaSessionHandlers): void {
     if (!isPlatformBrowser(this.platformId) || !('mediaSession' in navigator)) return;
@@ -50,6 +77,17 @@ export class MediaSessionController {
         handlers.onSeekDelta(details.seekOffset ?? 10);
       });
       navigator.mediaSession.setActionHandler('stop', handlers.onPause);
+      if (this.enterPipHandler) {
+        try {
+          navigator.mediaSession.setActionHandler(
+            'enterpictureinpicture' as MediaSessionAction,
+            (details: MediaSessionActionDetails) =>
+              this.enterPipHandler?.(details as AutoPipActionDetails),
+          );
+        } catch {
+          // Optional across browsers
+        }
+      }
     } catch {
       // Optional across browsers
     }
@@ -64,19 +102,30 @@ export class MediaSessionController {
     }
   }
 
-  syncPosition(currentSec: number, durationSec: number, force = false): void {
+  syncPosition(
+    currentSec: number,
+    durationSec: number,
+    force = false,
+    playbackRate = 1,
+  ): void {
     if (!isPlatformBrowser(this.platformId) || !('mediaSession' in navigator)) return;
     if (typeof navigator.mediaSession.setPositionState !== 'function') return;
     const now = Date.now();
-    if (!force && now - this.lastPositionSyncTs < 5000) return;
-    if (!Number.isFinite(durationSec) || durationSec <= 0 || !Number.isFinite(currentSec) || currentSec < 0) {
+    if (!force && now - this.lastPositionSyncTs < 1000) return;
+    if (
+      !Number.isFinite(durationSec) ||
+      durationSec <= 0 ||
+      !Number.isFinite(currentSec) ||
+      currentSec < 0
+    ) {
       return;
     }
     this.lastPositionSyncTs = now;
     try {
+      const safeRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
       navigator.mediaSession.setPositionState({
         duration: durationSec,
-        playbackRate: 1,
+        playbackRate: safeRate,
         position: Math.min(currentSec, durationSec),
       });
     } catch {

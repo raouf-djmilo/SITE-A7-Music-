@@ -6,6 +6,7 @@ import {
   AlbumResult,
   ArtistProfileResponse,
   CoverResolution,
+  DirectInlineVideoInfo,
   HomeFeedResponse,
   PlayableMirrorsResponse,
   PlaylistDetailResponse,
@@ -35,6 +36,23 @@ export class MusicEngine {
   private readonly inFlightStreams = new Map<string, Promise<StreamResolution | null>>();
   private readonly clientPlayableCache = new Map<string, Track[]>();
   private readonly inFlightPlayable = new Map<string, Promise<Track[]>>();
+  private readonly clientVideoBundleCache = new Map<
+    string,
+    {
+      officialTrack: Track | null;
+      directVideo: DirectInlineVideoInfo | null;
+      audioStream: StreamResolution | null;
+      cachedAt: number;
+    }
+  >();
+  private readonly inFlightVideoBundles = new Map<
+    string,
+    Promise<{
+      officialTrack: Track | null;
+      directVideo: DirectInlineVideoInfo | null;
+      audioStream: StreamResolution | null;
+    } | null>
+  >();
 
   private homeLoaded = false;
   private homeInFlight: Promise<HomeFeedResponse | null> | null = null;
@@ -217,34 +235,43 @@ export class MusicEngine {
   }
 
   /**
-   * Finds oEmbed-verified playable YouTube mirror candidates for an embed-restricted
-   * or chart-indexed (`resolve:...`) song so playback never stalls on Error 100/101/150.
+   * Finds playable YouTube candidates for an embed-restricted or chart-indexed track (`purpose='audio'`)
+   * OR strictly matches the Official Music Video (`purpose='video'`) with anti-fan-lyrics filtering.
    */
-  async resolvePlayableMirrors(track: Track, excludeIds: string[] = []): Promise<Track[]> {
+  async resolvePlayableMirrors(
+    track: Track,
+    excludeIds: string[] = [],
+    options?: {purpose?: 'audio' | 'video'; signal?: AbortSignal},
+  ): Promise<Track[]> {
     if (!isPlatformBrowser(this.platformId) || !track?.title) return [];
+    const purpose: 'audio' | 'video' = options?.purpose === 'video' ? 'video' : 'audio';
     const sortedExclude = [...new Set(excludeIds.filter(Boolean))].sort();
-    const key = `${track.artist.toLowerCase()}::${track.title.toLowerCase()}::${sortedExclude.join(',')}`;
+    const key = `${purpose}::${track.artist.toLowerCase()}::${track.title.toLowerCase()}::${sortedExclude.join(',')}`;
 
     const hit = this.clientPlayableCache.get(key);
     if (hit) return hit;
+
+    if (options?.signal?.aborted) return [];
 
     const pending = this.inFlightPlayable.get(key);
     if (pending) return pending;
 
     const work = (async (): Promise<Track[]> => {
+      const ac = new AbortController();
+      const onExternalAbort = () => ac.abort();
+      options?.signal?.addEventListener('abort', onExternalAbort, {once: true});
+      const timer = setTimeout(() => ac.abort(), 5500);
       try {
-        const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 5500);
         let url =
           `/api/music/playable?videoId=${encodeURIComponent(track.videoId)}` +
           `&title=${encodeURIComponent(track.title)}` +
           `&artist=${encodeURIComponent(track.artist)}` +
-          `&durationSec=${encodeURIComponent(String(Math.round(track.durationSec || 0)))}`;
+          `&durationSec=${encodeURIComponent(String(Math.round(track.durationSec || 0)))}` +
+          `&purpose=${purpose}`;
         if (sortedExclude.length > 0) {
           url += `&exclude=${encodeURIComponent(sortedExclude.join(','))}`;
         }
         const resp = await fetch(url, {signal: ac.signal});
-        clearTimeout(timer);
         if (resp.ok) {
           const data = (await resp.json()) as PlayableMirrorsResponse;
           const candidates = data?.candidates ?? [];
@@ -256,6 +283,8 @@ export class MusicEngine {
       } catch {
         // Silent recovery fallback handled by caller
       } finally {
+        clearTimeout(timer);
+        options?.signal?.removeEventListener('abort', onExternalAbort);
         this.inFlightPlayable.delete(key);
       }
       return [];
@@ -263,6 +292,126 @@ export class MusicEngine {
 
     this.inFlightPlayable.set(key, work);
     return work;
+  }
+
+  /**
+   * Resolves the highest-confidence Official Music Video for a track (prioritizing official artist channel,
+   * VEVO, Clip Officiel, and ±8s duration sync while rejecting fan-uploaded lyrics videos).
+   */
+  async resolveOfficialVideo(track: Track, signal?: AbortSignal): Promise<Track | null> {
+    const candidates = await this.resolvePlayableMirrors(track, [], {
+      purpose: 'video',
+      signal,
+    });
+    return candidates[0] ?? null;
+  }
+
+  /**
+   * Single-shot resolver returning BOTH the verified Official Music Video candidate AND
+   * signed direct inline video URLs (H.264 `.m3u8` HLS + progressive H.264 `.mp4`) + audio stream
+   * in ONE network round-trip. Respects signed token expiry before serving from cache.
+   */
+  async resolveOfficialVideoBundle(
+    track: Track,
+    signal?: AbortSignal,
+  ): Promise<{
+    officialTrack: Track | null;
+    directVideo: DirectInlineVideoInfo | null;
+    audioStream: StreamResolution | null;
+  } | null> {
+    if (!isPlatformBrowser(this.platformId) || !track?.title) return null;
+    const key = `vidbundle::${track.videoId}::${track.artist.toLowerCase()}::${track.title.toLowerCase()}`;
+
+    const hit = this.clientVideoBundleCache.get(key);
+    if (hit) {
+      const expiresAt = hit.directVideo?.expiresAtMs ?? 0;
+      const directStillFresh =
+        Boolean(hit.directVideo && (hit.directVideo.hlsUrl || hit.directVideo.mp4Url)) &&
+        (expiresAt === 0 || Date.now() < expiresAt - 45_000);
+      const metadataStillFresh = Date.now() - hit.cachedAt < 4 * 60 * 1000;
+      if (directStillFresh && metadataStillFresh) {
+        return {
+          officialTrack: hit.officialTrack,
+          directVideo: hit.directVideo,
+          audioStream: hit.audioStream,
+        };
+      }
+      this.clientVideoBundleCache.delete(key);
+    }
+
+    if (signal?.aborted) return null;
+
+    const pending = this.inFlightVideoBundles.get(key);
+    if (pending) return pending;
+
+    const work = (async () => {
+      const ac = new AbortController();
+      const onExternalAbort = () => ac.abort();
+      signal?.addEventListener('abort', onExternalAbort, {once: true});
+      const timer = setTimeout(() => ac.abort(), 9500);
+      try {
+        const url =
+          `/api/music/playable?videoId=${encodeURIComponent(track.videoId)}` +
+          `&title=${encodeURIComponent(track.title)}` +
+          `&artist=${encodeURIComponent(track.artist)}` +
+          `&durationSec=${encodeURIComponent(String(Math.round(track.durationSec || 0)))}` +
+          `&purpose=video&includeStreams=1`;
+        const resp = await fetch(url, {signal: ac.signal});
+        if (resp.ok) {
+          const data = (await resp.json()) as PlayableMirrorsResponse;
+          const candidates = data?.candidates ?? [];
+          const officialTrack = candidates[0] ?? null;
+          const directVideo = data?.directVideo ?? null;
+          const audioStream = data?.audioStream ?? null;
+
+          if (candidates.length > 0) {
+            const playableKey = `video::${track.artist.toLowerCase()}::${track.title.toLowerCase()}::`;
+            this.setBoundedCache(this.clientPlayableCache, playableKey, candidates, 120);
+          }
+          if (audioStream?.mode && track.videoId) {
+            this.setBoundedCache(this.clientStreamCache, track.videoId, audioStream, 80);
+          }
+
+          const bundle = {
+            officialTrack,
+            directVideo,
+            audioStream,
+            cachedAt: Date.now(),
+          };
+          if (directVideo) {
+            this.setBoundedCache(this.clientVideoBundleCache, key, bundle, 60);
+          }
+          return {
+            officialTrack,
+            directVideo,
+            audioStream,
+          };
+        }
+      } catch {
+        // Handled by caller fallback
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onExternalAbort);
+        this.inFlightVideoBundles.delete(key);
+      }
+      return null;
+    })();
+
+    this.inFlightVideoBundles.set(key, work);
+    return work;
+  }
+
+  /**
+   * Silently pre-resolves the next track's Official Video + direct H.264/HLS stream + audio stream
+   * in the background (invoked once current track passes 5s playback).
+   */
+  prefetchOfficialVideoBundle(track: Track | null | undefined): void {
+    if (!track || !isPlatformBrowser(this.platformId) || !track.title) return;
+    const key = `vidbundle::${track.videoId}::${track.artist.toLowerCase()}::${track.title.toLowerCase()}`;
+    if (this.clientVideoBundleCache.has(key) || this.inFlightVideoBundles.has(key)) {
+      return;
+    }
+    void this.resolveOfficialVideoBundle(track);
   }
 
   /** Pre-resolves playable YouTube mirrors for lazy chart tracks silently in the background. */

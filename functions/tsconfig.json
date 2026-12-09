@@ -10,5 +10,14 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["./**/*.ts", "../src/music-api-core.ts"]
+  "include": [
+    "./**/*.ts",
+    "../src/music-api-core.ts",
+    "../src/mp4-stream-muxer.ts",
+    "../src/app/api/downloads/**/*.ts",
+    "../src/features/downloads/types/**/*.ts",
+    "../src/features/downloads/core/**/*.ts",
+    "../src/features/downloads/extractors/**/*.ts",
+    "../src/features/downloads/collections/**/*.ts"
+  ]
 }

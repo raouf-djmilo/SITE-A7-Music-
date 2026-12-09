@@ -1,6 +1,5 @@
 import {isPlatformBrowser} from '@angular/common';
 import {
-  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
   computed,
@@ -57,6 +56,12 @@ import {BrandLogo} from '../shared/brand-logo';
 import {DownloadButton} from '../shared/download-button';
 import {DownloadOptionsModal} from '../shared/download-options-modal';
 import {ProceduralMixCover} from '../shared/procedural-mix-cover';
+import {SmartLinkBar} from '../../features/downloads/client/smart-link-bar';
+import {LyricsOverlayView} from '../../features/lyrics/lyrics-overlay-view';
+import {PipController} from '../../features/player/pipController';
+import {StageMediaViewport} from '../../features/player/stage-media-viewport';
+import {PwaInstall} from '../../features/pwa/pwa-install';
+import {PwaInstallButton} from '../../features/pwa/pwa-install-button';
 
 type PlayerTab =
   | 'new'
@@ -95,7 +100,7 @@ interface BrowseCategoryCard {
 @Component({
   selector: 'app-listen-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [RouterLink, ArtworkImg, AppleFluidBackdrop, BrandLogo, DownloadButton, DownloadOptionsModal, ProceduralMixCover],
+  imports: [RouterLink, ArtworkImg, AppleFluidBackdrop, BrandLogo, DownloadButton, DownloadOptionsModal, ProceduralMixCover, SmartLinkBar, LyricsOverlayView, StageMediaViewport, PwaInstallButton],
   host: {
     '(window:keydown)': 'onStageKeydown($event)',
   },
@@ -582,6 +587,7 @@ interface BrowseCategoryCard {
 
         <!-- Sidebar Bottom Account Sync, Appearance & Portal Links (Seamless — Zero Harsh Border Lines) -->
         <div class="px-3.5 py-3.5 space-y-2.5 transition-colors">
+          <app-pwa-install-button variant="sidebar" />
           <!-- Unified A7 Account (Google Sign-In ⇄ Live Cloud Sync · Borderless Seamless Surface) -->
           @if (cloud.user(); as user) {
             <div
@@ -2101,7 +2107,7 @@ interface BrowseCategoryCard {
                           <!-- Instant Query Predictions -->
                           @if (sug.queries.length > 0) {
                             <div class="px-1.5 py-0.5">
-                              @for (qText of sug.queries.slice(0, 4); track qText) {
+                              @for (qText of sug.queries.slice(0, 4); track $index) {
                                 <button
                                   type="button"
                                   (click)="selectSuggestionQuery(qText)"
@@ -5660,30 +5666,55 @@ interface BrowseCategoryCard {
               <!-- ═══ LOCAL PC DOWNLOADS VIEW (100% Local Disk Storage — Music & Video — Zero Cloud DB) ═══ -->
               @case ('downloads') {
                 <div class="a7-stage-pad space-y-6 page-enter">
-                  <!-- Header -->
-                  <div class="border-b border-black/[0.07] dark:border-white/[0.08] pb-4 flex flex-wrap items-end justify-between gap-4">
+                  <!-- Header & Compact Top Controls Bar -->
+                  <div class="border-b border-black/[0.07] dark:border-white/[0.08] pb-4 flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h1 class="font-display text-3xl sm:text-[34px] font-bold tracking-[-0.03em]">Downloads</h1>
-                      <p class="text-[13px] text-[#6e6e73] dark:text-[#98989f] mt-0.5">
-                        @if (downloads.downloadCount() > 0) {
+                      @if (downloads.downloadCount() > 0) {
+                        <p class="text-[12.5px] text-[#6e6e73] dark:text-[#98989f] mt-0.5 tabular-nums">
                           {{ downloads.audioCount() }} music
                           &middot;
                           {{ downloads.videoCount() }} {{ downloads.videoCount() === 1 ? 'video' : 'videos' }}
                           &middot;
                           {{ downloads.totalSizeLabel() }}
-                          &middot; Saved on your PC
-                        } @else {
-                          Original studio music &amp; videos saved directly on your PC for offline playback
-                        }
-                      </p>
+                        </p>
+                      }
                     </div>
 
                     <div class="flex flex-wrap items-center gap-2">
-                      @if (downloads.audioCount() > 0 && downloads.folderPermission() === 'granted') {
+                      <!-- Compact PC Folder Status Button (replaces giant folder card) -->
+                      <button
+                        type="button"
+                        (click)="downloads.folderPermission() === 'prompt' ? downloads.requestFolderPermission() : downloads.chooseDownloadFolder()"
+                        [title]="downloads.folderPermission() === 'granted' ? 'Connected to PC Folder: ' + (downloads.folderName() || '') + ' (click to switch)' : downloads.folderPermission() === 'prompt' ? 'Reconnect PC Folder: ' + (downloads.folderName() || '') : 'Link a PC download folder (currently using Browser Offline Library)'"
+                        class="h-9 px-3.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] border border-black/[0.06] dark:border-white/[0.08] text-[#111114] dark:text-white text-[12.5px] font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <span
+                          class="w-2 h-2 rounded-full shrink-0"
+                          [class.bg-emerald-500]="downloads.folderPermission() === 'granted'"
+                          [class.bg-amber-500]="downloads.folderPermission() === 'prompt'"
+                          [class.bg-[#8e8e93]]="downloads.folderPermission() === 'none'"
+                          aria-hidden="true"
+                        ></span>
+                        <svg class="w-3.5 h-3.5 opacity-75 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+                        </svg>
+                        <span class="max-w-[140px] truncate">
+                          @if (downloads.folderPermission() === 'granted' && downloads.folderName()) {
+                            {{ downloads.folderName() }}
+                          } @else if (downloads.folderPermission() === 'prompt' && downloads.folderName()) {
+                            Reconnect {{ downloads.folderName() }}
+                          } @else {
+                            PC Folder
+                          }
+                        </span>
+                      </button>
+
+                      @if (downloads.audioCount() > 0) {
                         <button
                           type="button"
                           (click)="playAllDownloads(false)"
-                          class="h-9 px-4 rounded-full bg-[#FA243C] hover:bg-[#e11d34] text-white text-[13px] font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer apple-press"
+                          class="h-9 px-4 rounded-full bg-[#111114] hover:bg-[#27272a] dark:bg-white dark:hover:bg-neutral-200 text-white dark:text-[#111114] text-[13px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer apple-press whitespace-nowrap"
                         >
                           <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                             <polygon points="6 4 20 12 6 20 6 4" />
@@ -5693,7 +5724,7 @@ interface BrowseCategoryCard {
                         <button
                           type="button"
                           (click)="playAllDownloads(true)"
-                          class="h-9 px-4 rounded-full bg-black/[0.06] dark:bg-white/[0.1] hover:bg-black/[0.1] dark:hover:bg-white/[0.15] text-[#1d1d1f] dark:text-white text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer apple-press"
+                          class="h-9 px-4 rounded-full bg-black/[0.06] dark:bg-white/[0.1] hover:bg-black/[0.1] dark:hover:bg-white/[0.15] text-[#111114] dark:text-white text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer apple-press whitespace-nowrap"
                         >
                           <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22" />
@@ -5708,33 +5739,26 @@ interface BrowseCategoryCard {
                     </div>
                   </div>
 
-                  <!-- Clean Download Preferences Bar (Only Music / Video & Music · One-Click Toggle · Video Quality) -->
-                  <div class="rounded-[20px] p-4 bg-black/[0.03] dark:bg-white/[0.045] ring-1 ring-black/[0.05] dark:ring-white/[0.07] space-y-3">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
-                      <div class="flex flex-wrap items-center gap-2.5">
-                        <!-- Default Mode Selector -->
-                        <div class="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-[12px] font-semibold">
-                          @for (modeOpt of downloadModeOptions; track modeOpt.id) {
-                            <button
-                              type="button"
-                              (click)="downloads.setPreferredMode(modeOpt.id)"
-                              class="px-3.5 py-1 rounded-full transition-all cursor-pointer"
-                              [class.bg-white]="downloads.preferredMode() === modeOpt.id"
-                              [class.dark:bg-white/20]="downloads.preferredMode() === modeOpt.id"
-                              [class.text-[#1d1d1f]]="downloads.preferredMode() === modeOpt.id"
-                              [class.dark:text-white]="downloads.preferredMode() === modeOpt.id"
-                              [class.shadow-xs]="downloads.preferredMode() === modeOpt.id"
-                              [class.text-[#6e6e73]]="downloads.preferredMode() !== modeOpt.id"
-                              [class.dark:text-white/60]="downloads.preferredMode() !== modeOpt.id"
-                            >
-                              {{ modeOpt.label }}
-                            </button>
-                          }
-                        </div>
-
-                        <span class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11.5px] font-semibold">
-                          Studio Audio &middot; HD Cover
-                        </span>
+                  <!-- Clean Obsidian Glass Preferences Strip -->
+                  <div class="rounded-[20px] p-3.5 bg-black/[0.03] dark:bg-white/[0.045] border border-black/[0.06] dark:border-white/[0.08] space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2.5">
+                      <!-- Default Mode Selector -->
+                      <div class="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-[12px] font-semibold">
+                        @for (modeOpt of downloadModeOptions; track modeOpt.id) {
+                          <button
+                            type="button"
+                            (click)="downloads.setPreferredMode(modeOpt.id)"
+                            class="px-3.5 py-1 rounded-full transition-all cursor-pointer whitespace-nowrap"
+                            [class.bg-[#111114]]="downloads.preferredMode() === modeOpt.id"
+                            [class.dark:bg-white]="downloads.preferredMode() === modeOpt.id"
+                            [class.text-white]="downloads.preferredMode() === modeOpt.id"
+                            [class.dark:text-[#111114]]="downloads.preferredMode() === modeOpt.id"
+                            [class.text-[#6e6e73]]="downloads.preferredMode() !== modeOpt.id"
+                            [class.dark:text-white/65]="downloads.preferredMode() !== modeOpt.id"
+                          >
+                            {{ modeOpt.label }}
+                          </button>
+                        }
                       </div>
 
                       <!-- One-Click Download Toggle -->
@@ -5745,17 +5769,19 @@ interface BrowseCategoryCard {
                         (click)="downloads.setDirectDownload(!downloads.directDownload())"
                         class="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] transition-colors cursor-pointer"
                       >
-                        <span class="text-[12px] font-semibold text-[#1d1d1f] dark:text-white">
+                        <span class="text-[12px] font-semibold text-[#111114] dark:text-white">
                           One-Click Download
                         </span>
                         <span
                           class="relative inline-flex w-9 h-5 rounded-full transition-colors duration-200 shrink-0"
-                          [class.bg-[#FA243C]]="downloads.directDownload()"
+                          [class.bg-[#111114]]="downloads.directDownload()"
+                          [class.dark:bg-white]="downloads.directDownload()"
                           [class.bg-black/20]="!downloads.directDownload()"
                           [class.dark:bg-white/25]="!downloads.directDownload()"
                         >
                           <span
                             class="inline-block w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform duration-200 mt-0.5 ml-0.5"
+                            [class.dark:bg-[#111114]]="downloads.directDownload()"
                             [class.translate-x-4]="downloads.directDownload()"
                           ></span>
                         </span>
@@ -5763,17 +5789,19 @@ interface BrowseCategoryCard {
                     </div>
 
                     <!-- Preferred Video Quality Selector Row -->
-                    <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
-                      <span class="text-[11px] font-semibold text-[#6e6e73] dark:text-[#98989f] mr-1">
+                    <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-black/[0.05] dark:border-white/[0.06]">
+                      <span class="text-[11.5px] font-medium text-[#6e6e73] dark:text-[#98989f] mr-1">
                         Video Quality
                       </span>
                       @for (qOpt of downloadVideoQualityOptions; track qOpt.id) {
                         <button
                           type="button"
                           (click)="downloads.setPreferredVideoQuality(qOpt.id)"
-                          class="px-2.5 py-1 rounded-full text-[11.5px] font-semibold transition-all cursor-pointer"
-                          [class.bg-[#FA243C]]="downloads.preferredVideoQuality() === qOpt.id"
+                          class="px-2.5 py-1 rounded-lg text-[11.5px] font-semibold transition-all cursor-pointer tabular-nums"
+                          [class.bg-[#111114]]="downloads.preferredVideoQuality() === qOpt.id"
+                          [class.dark:bg-white]="downloads.preferredVideoQuality() === qOpt.id"
                           [class.text-white]="downloads.preferredVideoQuality() === qOpt.id"
+                          [class.dark:text-[#111114]]="downloads.preferredVideoQuality() === qOpt.id"
                           [class.bg-black/[0.05]]="downloads.preferredVideoQuality() !== qOpt.id"
                           [class.dark:bg-white/[0.08]]="downloads.preferredVideoQuality() !== qOpt.id"
                           [class.text-[#515154]]="downloads.preferredVideoQuality() !== qOpt.id"
@@ -5785,117 +5813,8 @@ interface BrowseCategoryCard {
                     </div>
                   </div>
 
-                  <!-- PC Folder Permission & Changeable Storage Location Card -->
-                  @if (downloads.fsApiSupported()) {
-                    @if (downloads.folderPermission() === 'none') {
-                      <div class="rounded-[22px] p-6 sm:p-8 bg-black/[0.03] dark:bg-white/[0.045] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
-                        <div class="flex items-start gap-4 max-w-2xl">
-                          <div class="w-12 h-12 rounded-2xl bg-[#FA243C]/12 dark:bg-[#FF375F]/18 text-[#FA243C] dark:text-[#FF375F] flex items-center justify-center shrink-0">
-                            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-                              <path d="M12 10v6" />
-                              <path d="m9 13 3 3 3-3" />
-                            </svg>
-                          </div>
-                          <div class="space-y-1">
-                            <h2 class="font-display text-[18px] font-bold tracking-tight text-[#1d1d1f] dark:text-white">
-                              Choose Your PC Download Folder
-                            </h2>
-                            <p class="text-[13.5px] leading-relaxed text-[#515154] dark:text-[#a1a1aa]">
-                              Grant permission once to pick where A7 Music saves songs and videos on your computer. Files stream directly to your PC disk with zero RAM spikes &mdash; never stored in any cloud database &mdash; and you can switch folders anytime.
-                            </p>
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          (click)="downloads.chooseDownloadFolder()"
-                          class="h-10 px-5 rounded-full bg-[#111114] dark:bg-white text-white dark:text-[#111114] text-[13.5px] font-semibold inline-flex items-center gap-2 shrink-0 hover:opacity-90 transition-opacity cursor-pointer apple-press shadow-sm"
-                        >
-                          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-                          </svg>
-                          <span>Choose PC Folder</span>
-                        </button>
-                      </div>
-                    } @else if (downloads.folderPermission() === 'prompt') {
-                      <div class="rounded-[20px] p-5 bg-amber-500/[0.08] dark:bg-amber-400/[0.08] flex flex-wrap items-center justify-between gap-4">
-                        <div class="flex items-center gap-3.5 min-w-0">
-                          <div class="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-300 flex items-center justify-center shrink-0">
-                            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-                            </svg>
-                          </div>
-                          <div class="min-w-0">
-                            <p class="text-[14px] font-semibold text-[#1d1d1f] dark:text-white truncate">
-                              Reconnect PC Folder: {{ downloads.folderName() }}
-                            </p>
-                            <p class="text-[12.5px] text-[#6e6e73] dark:text-[#a1a1aa]">
-                              Browser security asks for 1-click confirmation after reopening the tab to read &amp; write your local folder.
-                            </p>
-                          </div>
-                        </div>
-                        <div class="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            (click)="downloads.requestFolderPermission()"
-                            class="h-9 px-4 rounded-full bg-[#111114] dark:bg-white text-white dark:text-[#111114] text-[13px] font-semibold cursor-pointer apple-press"
-                          >
-                            Grant Folder Access
-                          </button>
-                          <button
-                            type="button"
-                            (click)="downloads.chooseDownloadFolder()"
-                            class="h-9 px-3.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-[12.5px] font-semibold text-[#1d1d1f] dark:text-white cursor-pointer"
-                          >
-                            Change Folder
-                          </button>
-                        </div>
-                      </div>
-                    } @else {
-                      <div class="rounded-[18px] px-4 py-3.5 bg-black/[0.03] dark:bg-white/[0.045] flex flex-wrap items-center justify-between gap-3">
-                        <div class="flex items-center gap-3 min-w-0">
-                          <div class="w-9 h-9 rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                            <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-                            </svg>
-                          </div>
-                          <div class="min-w-0">
-                            <p class="text-[13.5px] font-semibold text-[#1d1d1f] dark:text-white truncate flex items-center gap-2">
-                              <span>PC Folder: {{ downloads.folderName() }}</span>
-                              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
-                                Local Storage Active
-                              </span>
-                            </p>
-                            <p class="text-[12px] text-[#6e6e73] dark:text-[#98989f] truncate">
-                              All downloaded music &amp; videos stream directly to this folder on your PC &middot; {{ downloads.totalSizeLabel() }} used locally
-                            </p>
-                          </div>
-                        </div>
-
-                        <div class="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            (click)="downloads.refreshFolder()"
-                            class="h-8 px-3 rounded-full bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] text-[12px] font-medium text-[#1d1d1f] dark:text-white cursor-pointer transition-colors"
-                          >
-                            Refresh
-                          </button>
-                          <button
-                            type="button"
-                            (click)="downloads.chooseDownloadFolder()"
-                            class="h-8 px-3.5 rounded-full bg-black/[0.07] dark:bg-white/[0.12] hover:bg-black/[0.11] dark:hover:bg-white/[0.18] text-[12px] font-semibold text-[#1d1d1f] dark:text-white cursor-pointer transition-colors"
-                          >
-                            Change Folder
-                          </button>
-                        </div>
-                      </div>
-                    }
-                  } @else {
-                    <div class="rounded-[18px] px-4 py-3.5 bg-black/[0.03] dark:bg-white/[0.045] text-[13px] text-[#515154] dark:text-[#a1a1aa]">
-                      Your browser saves downloaded music &amp; videos directly into your PC&rsquo;s default <strong>Downloads</strong> folder (for custom folder selection &amp; instant offline playback, use Chrome, Edge, Brave, or Opera).
-                    </div>
-                  }
+                  <!-- Universal Smart Link & Collection Downloader Bar -->
+                  <app-smart-link-bar (downloadCompleted)="onSmartDownloadCompleted($event)" />
 
                   <!-- Active Downloads Live Progress Queue (Supports Resumable Video + Music Speed/ETA) -->
                   @if (downloads.activeJobsList().length > 0) {
@@ -5905,31 +5824,20 @@ interface BrowseCategoryCard {
                       </h2>
                       <div class="space-y-2">
                         @for (job of downloads.activeJobsList(); track job.jobId) {
-                          <div class="rounded-2xl p-3 bg-black/[0.03] dark:bg-white/[0.05] ring-1 ring-black/[0.05] dark:ring-white/[0.06] flex items-center gap-3.5">
+                          <div class="rounded-2xl p-3 bg-black/[0.03] dark:bg-white/[0.05] border border-black/[0.06] dark:border-white/[0.08] flex items-center gap-3.5">
                             <div class="w-11 h-11 rounded-[8px] overflow-hidden shrink-0 bg-black/10">
                               <img [src]="job.thumbnail" [alt]="job.title" referrerpolicy="no-referrer" class="w-full h-full object-cover" />
                             </div>
                             <div class="flex-1 min-w-0 space-y-1.5">
                               <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="flex items-center gap-2 min-w-0">
-                                  <span
-                                    class="px-1.5 py-0.5 rounded-[5px] text-[9.5px] font-extrabold uppercase tracking-wider shrink-0"
-                                    [class.bg-[#0071E3]/15]="job.mediaKind === 'video'"
-                                    [class.text-[#0071E3]]="job.mediaKind === 'video'"
-                                    [class.dark:text-[#2997FF]]="job.mediaKind === 'video'"
-                                    [class.bg-[#FA243C]/15]="job.mediaKind === 'audio'"
-                                    [class.text-[#FA243C]]="job.mediaKind === 'audio'"
-                                    [class.dark:text-[#FF375F]]="job.mediaKind === 'audio'"
-                                  >
-                                    {{ job.mediaKind === 'video' ? 'Video' : 'Music' }}
-                                  </span>
-                                  <p class="text-[13.5px] font-semibold truncate text-[#1d1d1f] dark:text-white">
+                                  <p class="text-[13.5px] font-semibold truncate text-[#111114] dark:text-white">
                                     {{ job.title }}
                                     <span class="font-normal text-[#6e6e73] dark:text-[#98989f]">&mdash; {{ job.artist }}</span>
                                   </p>
                                   @if (job.qualityLabel) {
-                                    <span class="hidden md:inline-flex px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-black/[0.05] dark:bg-white/[0.09] text-[#515154] dark:text-white/75 shrink-0">
-                                      {{ job.qualityLabel }}
+                                    <span class="hidden md:inline text-[11px] font-medium text-[#86868b] shrink-0">
+                                      &middot; {{ job.qualityLabel }}
                                     </span>
                                   }
                                 </div>
@@ -5938,10 +5846,8 @@ interface BrowseCategoryCard {
                                   class="text-[12px] font-semibold tabular-nums shrink-0"
                                   [class.text-amber-600]="job.status === 'reconnecting'"
                                   [class.dark:text-amber-300]="job.status === 'reconnecting'"
-                                  [class.text-[#0071E3]]="job.status !== 'reconnecting' && job.mediaKind === 'video'"
-                                  [class.dark:text-[#2997FF]]="job.status !== 'reconnecting' && job.mediaKind === 'video'"
-                                  [class.text-[#FA243C]]="job.status !== 'reconnecting' && job.mediaKind === 'audio'"
-                                  [class.dark:text-[#FF375F]]="job.status !== 'reconnecting' && job.mediaKind === 'audio'"
+                                  [class.text-[#111114]]="job.status !== 'reconnecting'"
+                                  [class.dark:text-white]="job.status !== 'reconnecting'"
                                 >
                                   @if (job.status === 'probing') {
                                     Extracting master...
@@ -5967,10 +5873,8 @@ interface BrowseCategoryCard {
                                 <div
                                   class="h-full rounded-full transition-[width] duration-150"
                                   [class.bg-amber-500]="job.status === 'reconnecting'"
-                                  [class.bg-[#0071E3]]="job.status !== 'reconnecting' && job.mediaKind === 'video'"
-                                  [class.dark:bg-[#2997FF]]="job.status !== 'reconnecting' && job.mediaKind === 'video'"
-                                  [class.bg-[#FA243C]]="job.status !== 'reconnecting' && job.mediaKind === 'audio'"
-                                  [class.dark:bg-[#FF375F]]="job.status !== 'reconnecting' && job.mediaKind === 'audio'"
+                                  [class.bg-[#111114]]="job.status !== 'reconnecting'"
+                                  [class.dark:bg-white]="job.status !== 'reconnecting'"
                                   [style.width.%]="job.progress * 100"
                                 ></div>
                               </div>
@@ -5978,7 +5882,7 @@ interface BrowseCategoryCard {
                             <button
                               type="button"
                               (click)="downloads.cancelDownload({id: job.trackKey, videoId: job.trackKey}, job.jobId)"
-                              class="px-3 py-1 rounded-full bg-black/[0.06] dark:bg-white/[0.1] hover:bg-[#FA243C]/15 hover:text-[#FA243C] text-[12px] font-semibold cursor-pointer shrink-0"
+                              class="px-3 py-1 rounded-full bg-black/[0.06] dark:bg-white/[0.1] hover:bg-black/[0.12] dark:hover:bg-white/[0.16] text-[12px] font-semibold text-[#111114] dark:text-white cursor-pointer shrink-0 transition-colors"
                             >
                               Cancel
                             </button>
@@ -5988,37 +5892,37 @@ interface BrowseCategoryCard {
                     </section>
                   }
 
-                  <!-- Local Offline Filter Pills (All / Music / Videos) + Search -->
+                  <!-- Clean Separation Filter Tabs (App Music / Imported / Videos) + Search -->
                   @if (downloads.downloadCount() > 0) {
                     <div class="flex flex-wrap items-center justify-between gap-3">
                       <div class="inline-flex items-center p-0.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-[12.5px] font-semibold">
                         <button
                           type="button"
-                          (click)="downloadMediaFilter.set('all')"
+                          (click)="downloadMediaFilter.set('app_music')"
                           class="px-3.5 py-1 rounded-full transition-colors cursor-pointer"
-                          [class.bg-white]="downloadMediaFilter() === 'all'"
-                          [class.dark:bg-white/20]="downloadMediaFilter() === 'all'"
-                          [class.text-[#1d1d1f]]="downloadMediaFilter() === 'all'"
-                          [class.dark:text-white]="downloadMediaFilter() === 'all'"
-                          [class.shadow-xs]="downloadMediaFilter() === 'all'"
-                          [class.text-[#6e6e73]]="downloadMediaFilter() !== 'all'"
-                          [class.dark:text-white/60]="downloadMediaFilter() !== 'all'"
+                          [class.bg-white]="downloadMediaFilter() === 'app_music'"
+                          [class.dark:bg-white/20]="downloadMediaFilter() === 'app_music'"
+                          [class.text-[#1d1d1f]]="downloadMediaFilter() === 'app_music'"
+                          [class.dark:text-white]="downloadMediaFilter() === 'app_music'"
+                          [class.shadow-xs]="downloadMediaFilter() === 'app_music'"
+                          [class.text-[#6e6e73]]="downloadMediaFilter() !== 'app_music'"
+                          [class.dark:text-white/60]="downloadMediaFilter() !== 'app_music'"
                         >
-                          All ({{ downloads.downloadCount() }})
+                          App Music ({{ downloads.appMusicCount() }})
                         </button>
                         <button
                           type="button"
-                          (click)="downloadMediaFilter.set('audio')"
+                          (click)="downloadMediaFilter.set('imported')"
                           class="px-3.5 py-1 rounded-full transition-colors cursor-pointer"
-                          [class.bg-white]="downloadMediaFilter() === 'audio'"
-                          [class.dark:bg-white/20]="downloadMediaFilter() === 'audio'"
-                          [class.text-[#1d1d1f]]="downloadMediaFilter() === 'audio'"
-                          [class.dark:text-white]="downloadMediaFilter() === 'audio'"
-                          [class.shadow-xs]="downloadMediaFilter() === 'audio'"
-                          [class.text-[#6e6e73]]="downloadMediaFilter() !== 'audio'"
-                          [class.dark:text-white/60]="downloadMediaFilter() !== 'audio'"
+                          [class.bg-white]="downloadMediaFilter() === 'imported'"
+                          [class.dark:bg-white/20]="downloadMediaFilter() === 'imported'"
+                          [class.text-[#1d1d1f]]="downloadMediaFilter() === 'imported'"
+                          [class.dark:text-white]="downloadMediaFilter() === 'imported'"
+                          [class.shadow-xs]="downloadMediaFilter() === 'imported'"
+                          [class.text-[#6e6e73]]="downloadMediaFilter() !== 'imported'"
+                          [class.dark:text-white/60]="downloadMediaFilter() !== 'imported'"
                         >
-                          Music ({{ downloads.audioCount() }})
+                          Imported ({{ downloads.importedCount() }})
                         </button>
                         <button
                           type="button"
@@ -6047,7 +5951,7 @@ interface BrowseCategoryCard {
                             [value]="downloadFilterQuery()"
                             (input)="onDownloadFilterInput($event)"
                             placeholder="Filter saved files..."
-                            class="w-full h-9 pl-10 pr-4 rounded-full bg-black/[0.045] dark:bg-white/[0.07] text-[13.5px] text-[#1d1d1f] dark:text-white placeholder:text-[#86868b] focus:outline-none focus:ring-2 focus:ring-[#FA243C]/35"
+                            class="w-full h-9 pl-10 pr-4 rounded-full bg-black/[0.045] dark:bg-white/[0.07] text-[13.5px] text-[#111114] dark:text-white placeholder:text-[#86868b] focus:outline-none focus:ring-2 focus:ring-black/20 dark:focus:ring-white/25"
                           />
                         </div>
                       }
@@ -6061,9 +5965,9 @@ interface BrowseCategoryCard {
                         @if (downloads.downloadCount() > 0 && downloadFilterQuery().trim()) {
                           No downloaded files match "{{ downloadFilterQuery() }}".
                         } @else if (downloads.downloadCount() > 0) {
-                          No {{ downloadMediaFilter() === 'video' ? 'videos' : 'music files' }} saved in this folder yet.
+                          No {{ downloadMediaFilter() === 'video' ? 'videos' : downloadMediaFilter() === 'imported' ? 'imported links' : 'app music files' }} saved in this section yet.
                         } @else {
-                          No music or videos downloaded in this folder yet. Click the download icon on any song or video to choose Only Music or Video &amp; Music.
+                          No music or videos downloaded yet. Paste any smart link above or click the download icon on any song or video.
                         }
                       </p>
                       @if (downloads.downloadCount() === 0) {
@@ -6078,7 +5982,7 @@ interface BrowseCategoryCard {
                     </div>
                   } @else {
                     <div class="divide-y divide-black/[0.07] dark:divide-white/[0.08]">
-                      @for (item of filteredDownloads(); track item.fileName) {
+                      @for (item of filteredDownloads(); track item.id + '|' + item.fileName) {
                         <div class="group py-2.5 px-2 rounded-xl hover:bg-black/[0.03] dark:hover:bg-white/[0.04] flex items-center gap-3.5 transition-colors">
                           <button
                             type="button"
@@ -6121,22 +6025,10 @@ interface BrowseCategoryCard {
                               class="flex items-center gap-1.5 max-w-full text-left cursor-pointer"
                             >
                               <span
-                                class="px-1.5 py-0.5 rounded-[5px] text-[9px] font-extrabold uppercase tracking-wider shrink-0"
-                                [class.bg-[#0071E3]/15]="item.mediaKind === 'video'"
-                                [class.text-[#0071E3]]="item.mediaKind === 'video'"
-                                [class.dark:text-[#2997FF]]="item.mediaKind === 'video'"
-                                [class.bg-[#FA243C]/12]="item.mediaKind !== 'video'"
-                                [class.text-[#FA243C]]="item.mediaKind !== 'video'"
-                                [class.dark:text-[#FF375F]]="item.mediaKind !== 'video'"
-                              >
-                                {{ item.mediaKind === 'video' ? 'Video' : 'Music' }}
-                              </span>
-                              <span
                                 class="text-[14px] font-medium truncate"
-                                [class.text-[#FA243C]]="item.mediaKind !== 'video' && isActiveTrack(item.id)"
-                                [class.dark:text-[#FF375F]]="item.mediaKind !== 'video' && isActiveTrack(item.id)"
-                                [class.text-[#1d1d1f]]="item.mediaKind === 'video' || !isActiveTrack(item.id)"
-                                [class.dark:text-[#f5f5f7]]="item.mediaKind === 'video' || !isActiveTrack(item.id)"
+                                [class.font-semibold]="item.mediaKind !== 'video' && isActiveTrack(item.id)"
+                                [class.text-[#111114]]="true"
+                                [class.dark:text-white]="true"
                               >
                                 {{ item.title }}
                               </span>
@@ -6147,17 +6039,17 @@ interface BrowseCategoryCard {
                             <button
                               type="button"
                               (click)="openArtist(item.artist, item.channelId)"
-                              class="block max-w-full text-left text-[12.5px] text-[#6e6e73] dark:text-[#98989f] hover:text-[#FA243C] hover:underline truncate cursor-pointer"
+                              class="block max-w-full text-left text-[12.5px] text-[#6e6e73] dark:text-[#98989f] hover:text-[#111114] dark:hover:text-white hover:underline truncate cursor-pointer"
                             >
                               {{ item.artist }}@if (hasNavigableAlbum(item.album)) { &middot; {{ item.album }} }
                             </button>
                           </div>
 
                           <span
-                            class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-black/[0.05] dark:bg-white/[0.08] text-[#515154] dark:text-white/75 shrink-0"
+                            class="hidden sm:inline text-[11.5px] font-medium text-[#6e6e73] dark:text-[#98989f] shrink-0 tabular-nums"
                             [title]="item.fileName"
                           >
-                            {{ item.bitrateLabel }}
+                            {{ item.mediaKind === 'video' ? 'Video' : 'Audio' }} &middot; {{ item.bitrateLabel }}
                           </span>
 
                           <span class="text-[12px] tabular-nums text-[#86868b] shrink-0">
@@ -6177,8 +6069,8 @@ interface BrowseCategoryCard {
                             type="button"
                             (click)="downloads.removeDownload(item)"
                             [attr.aria-label]="'Remove ' + item.title + ' from PC'"
-                            title="Delete file from PC folder"
-                            class="w-7 h-7 rounded-full inline-flex items-center justify-center text-[#86868b] hover:text-[#FA243C] hover:bg-[#FA243C]/10 cursor-pointer shrink-0 transition-colors"
+                            title="Remove saved file"
+                            class="w-7 h-7 rounded-full inline-flex items-center justify-center text-[#86868b] hover:text-[#111114] dark:hover:text-white hover:bg-black/[0.07] dark:hover:bg-white/[0.12] cursor-pointer shrink-0 transition-colors"
                           >
                             <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                               <path d="M3 6h18" />
@@ -6273,8 +6165,8 @@ interface BrowseCategoryCard {
           </div>
         </main>
 
-        <!-- Subtle Playback Recovery & Local Download Status Notice Pill -->
-        @if (player.playbackNotice() || downloads.statusMessage(); as notice) {
+        <!-- Subtle Playback Recovery, PiP & Local Download Status Notice Pill -->
+        @if (player.playbackNotice() || downloads.statusMessage() || (!player.stageOpen() ? pip.pipNotice() : null); as notice) {
           <div class="pointer-events-none absolute bottom-[92px] inset-x-0 lg:left-[244px] z-30 px-4 flex justify-center">
             <div class="px-4 py-1.5 rounded-full text-[12.5px] font-medium bg-[#1d1d1f]/88 dark:bg-white/92 text-white dark:text-[#1d1d1f] backdrop-blur-md shadow-md">
               {{ notice }}
@@ -6283,9 +6175,10 @@ interface BrowseCategoryCard {
         }
 
         <!-- ─── FLOATING APPLE iOS 26 LIQUID GLASS BOTTOM MINI-PLAYER BAR ─── -->
-        <!-- Centered across visible stage right of the Liquid Glass Sidebar and left of Up Next -->
+        <!-- Automatically hidden while the Floating Mini-Video Window is active to eliminate duplicate controls -->
         <div
           class="pointer-events-none absolute bottom-4 sm:bottom-5 inset-x-0 lg:left-[244px] z-30 px-3 sm:px-6 flex justify-center"
+          [class.hidden]="floatingMiniVideoActive()"
         >
           <div
             class="pointer-events-auto relative w-full max-w-[700px] apple-liquid-bar rounded-full h-[64px] px-3.5 sm:px-5 flex items-center gap-2.5 sm:gap-4"
@@ -6602,8 +6495,35 @@ interface BrowseCategoryCard {
               </div>
             }
 
-            <!-- Right: Up Next Toggle & Inline Expanding Apple Liquid Glass Volume Capsule -->
+            <!-- Right: Lyrics Toggle, Up Next Toggle & Inline Expanding Apple Liquid Glass Volume Capsule -->
             <div class="relative flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <!-- Synced Lyrics Quick Toggle Button -->
+              @if (player.currentTrack()) {
+                <button
+                  type="button"
+                  (click)="player.toggleLyrics()"
+                  [attr.aria-pressed]="player.stageOpen() && player.lyricsOpen()"
+                  aria-label="Toggle synced lyrics"
+                  title="Lyrics"
+                  class="w-8 h-8 rounded-[9px] inline-flex items-center justify-center transition-all duration-200 cursor-pointer"
+                  [class.text-[#0071E3]]="player.stageOpen() && player.lyricsOpen() && _notArtistTheme()"
+                  [class.dark:text-[#2997FF]]="player.stageOpen() && player.lyricsOpen()"
+                  [class.text-[#60a5fa]]="player.stageOpen() && player.lyricsOpen() && artistThemeActive()"
+                  [class.bg-[#0071E3]/10]="player.stageOpen() && player.lyricsOpen()"
+                  [class.text-[#1d1d1f]]="!(player.stageOpen() && player.lyricsOpen()) && _notArtistTheme()"
+                  [class.dark:text-white]="!(player.stageOpen() && player.lyricsOpen()) && _notArtistTheme()"
+                  [class.text-white]="!(player.stageOpen() && player.lyricsOpen()) && artistThemeActive()"
+                  [class.hover:bg-black/5]="!(player.stageOpen() && player.lyricsOpen()) && _notArtistTheme()"
+                  [class.dark:hover:bg-white/10]="!(player.stageOpen() && player.lyricsOpen())"
+                >
+                  <svg class="w-[17px] h-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                    <path d="M8 9h8" />
+                    <path d="M8 13h5" />
+                  </svg>
+                </button>
+              }
+
               <!-- Queue / Up Next Toggle Button -->
               <button
                 type="button"
@@ -6917,34 +6837,47 @@ interface BrowseCategoryCard {
         </aside>
       }
 
-      <!-- ─── FULL-SCREEN APPLE MUSIC NOW PLAYING & VIDEO STAGE (Mounted ONLY when a track is active -> 0ms startup glitch!) ─── -->
+      <!-- ─── FULL-SCREEN APPLE MUSIC NOW PLAYING & VIDEO STAGE + SINGLE-VIDEO FLOATING MINI-PLAYER ─── -->
       @if (player.currentTrack(); as active) {
         <div
-          class="a7-stage-shell fixed inset-0 z-50 flex flex-col text-white overflow-hidden transition-opacity duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-          [style.backgroundColor]="stagePalette().baseBg"
-          [style.opacity]="player.stageOpen() ? '1' : '0'"
-          [style.visibility]="player.stageOpen() ? 'visible' : 'hidden'"
+          class="a7-stage-shell fixed inset-0 z-50 flex flex-col text-white transition-opacity duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          [style.backgroundColor]="player.stageOpen() ? stagePalette().baseBg : 'transparent'"
+          [style.opacity]="player.stageOpen() || floatingMiniVideoActive() || player.hasLiveStageMedia() ? '1' : '0'"
+          [style.visibility]="player.stageOpen() || floatingMiniVideoActive() || player.hasLiveStageMedia() ? 'visible' : 'hidden'"
           [style.pointer-events]="player.stageOpen() ? 'auto' : 'none'"
           [class.a7-stage-open]="player.stageOpen()"
-          [class.opacity-100]="player.stageOpen()"
-          [class.pointer-events-auto]="player.stageOpen()"
-          [class.opacity-0]="!player.stageOpen()"
-          [class.pointer-events-none]="!player.stageOpen()"
-          [attr.aria-hidden]="!player.stageOpen()"
+          [class.a7-stage-floating]="floatingMiniVideoActive()"
+          [class.a7-stage-media-live]="player.hasLiveStageMedia()"
+          [class.overflow-hidden]="player.stageOpen()"
+          [class.overflow-visible]="!player.stageOpen()"
+          [attr.aria-hidden]="!player.stageOpen() && !floatingMiniVideoActive()"
         >
-          <!-- Apple Music–Grade Organic WebGL Liquid Color Backdrop (Zero CSS Blur, Locked 60–120fps) -->
+          <!-- Apple Music–Grade Organic WebGL Liquid Color Backdrop (Auto-Paused when Lyrics is open -> 0% GPU blur!) -->
           <app-apple-fluid-backdrop
+            [class.hidden]="!player.stageOpen()"
             [palette]="stagePalette()"
-            [active]="player.stageOpen()"
+            [active]="player.stageOpen() && !player.lyricsOpen()"
             [playing]="player.isPlaying()"
           />
 
+          <!-- Zero-Overheat Static Dominant-Color Gradient Layer for Synced Lyrics View (NO live blur!) -->
+          @if (player.stageOpen() && player.lyricsOpen()) {
+            <div
+              class="pointer-events-none absolute inset-0 z-[1]"
+              [style.background]="stageLyricsGradient()"
+              aria-hidden="true"
+            ></div>
+          }
+
           <!-- Floated Corner Controls (Matches Apple Music Web: reclaims +60px vertical stage height at 100% zoom) -->
-          <header class="pointer-events-none absolute top-3.5 sm:top-5 inset-x-4 sm:inset-x-6 z-20 flex items-center justify-between gap-3">
+          <header
+            class="pointer-events-none absolute top-3.5 sm:top-5 inset-x-4 sm:inset-x-6 z-20 flex items-center justify-between gap-3"
+            [class.hidden]="!player.stageOpen()"
+          >
             <button
               type="button"
               (click)="player.closeStage()"
-              aria-label="Close Now Playing"
+              aria-label="Minimize Now Playing"
               class="pointer-events-auto w-10 h-10 rounded-full text-white/80 hover:text-white hover:bg-white/[0.14] flex items-center justify-center transition-colors cursor-pointer apple-press focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
             >
               <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -6967,26 +6900,57 @@ interface BrowseCategoryCard {
                 </button>
                 <button
                   type="button"
-                  (click)="player.setStageMode('video')"
-                  class="px-3.5 py-1 rounded-full text-xs font-semibold transition-all cursor-pointer apple-press focus:outline-none"
+                  (click)="onSelectStageVideoMode()"
+                  class="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-semibold transition-all cursor-pointer apple-press focus:outline-none"
                   [class.bg-white]="player.stageMode() === 'video'"
                   [class.text-[#111113]]="player.stageMode() === 'video'"
                   [class.text-white/85]="player.stageMode() !== 'video'"
                 >
-                  Video
+                  @if (player.stageMode() === 'video' && player.stageVideoLoading()) {
+                    <span
+                      class="w-3 h-3 rounded-full border-[1.75px] border-current border-t-transparent animate-spin shrink-0"
+                      aria-hidden="true"
+                    ></span>
+                  }
+                  <span>Video</span>
                 </button>
               </div>
 
+              @if (pip.canShowStagePipButton()) {
+                <button
+                  type="button"
+                  (click)="pip.togglePictureInPicture()"
+                  [disabled]="player.stageVideoLoading() && !pip.documentPipSupported()"
+                  [attr.aria-pressed]="pip.isPiPOpen()"
+                  aria-label="Toggle Floating Picture-in-Picture"
+                  title="Floating Picture-in-Picture"
+                  class="w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer apple-press focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50 disabled:opacity-65"
+                  [class.bg-white]="pip.isPiPOpen()"
+                  [class.text-[#111113]]="pip.isPiPOpen()"
+                  [class.apple-liquid-pill]="!pip.isPiPOpen()"
+                  [class.text-white]="!pip.isPiPOpen()"
+                >
+                  @if (player.stageVideoLoading() && !pip.documentPipSupported()) {
+                    <span class="w-4 h-4 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true"></span>
+                  } @else {
+                    <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="14" rx="2" />
+                      <rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor" stroke="none" />
+                    </svg>
+                  }
+                </button>
+              }
+
               <button
                 type="button"
-                (click)="stageQueueOpen.set(!stageQueueOpen())"
-                [attr.aria-pressed]="stageQueueOpen()"
+                (click)="toggleStageQueueFromStage()"
+                [attr.aria-pressed]="stageQueueOpen() && !player.lyricsOpen()"
                 aria-label="Toggle Up Next queue"
                 class="w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer apple-press focus:outline-none focus-visible:ring-2 focus-visible:ring-white/50"
-                [class.bg-white]="stageQueueOpen()"
-                [class.text-[#111113]]="stageQueueOpen()"
-                [class.apple-liquid-pill]="!stageQueueOpen()"
-                [class.text-white]="!stageQueueOpen()"
+                [class.bg-white]="stageQueueOpen() && !player.lyricsOpen()"
+                [class.text-[#111113]]="stageQueueOpen() && !player.lyricsOpen()"
+                [class.apple-liquid-pill]="!(stageQueueOpen() && !player.lyricsOpen())"
+                [class.text-white]="!(stageQueueOpen() && !player.lyricsOpen())"
               >
                 <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="8" x2="21" y1="6" y2="6" />
@@ -7000,33 +6964,65 @@ interface BrowseCategoryCard {
             </div>
           </header>
 
-          <!-- Main Zoom-Responsive Apple Music Stage Layout (Zero distortion at 67% / 75% / 90% / 100% / 125%+) -->
+          <!-- Main Zoom-Responsive Apple Music Stage Layout (No transform when Floating Mini-Video is active so fixed positioning anchors to viewport) -->
           <div
-            class="a7-stage-body relative z-10 flex-1 min-h-0 overflow-y-auto no-scrollbar flex items-center justify-center gap-6 lg:gap-10 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            class="a7-stage-body relative z-10 flex-1 min-h-0 flex transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            [class.flex-col]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.lg:flex-row]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.items-stretch]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.lg:items-center]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.justify-start]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.lg:justify-center]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.gap-3]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.lg:gap-8]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+            [class.items-center]="!(player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split')"
+            [class.justify-center]="!(player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split')"
+            [class.gap-6]="!(player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split')"
+            [class.lg:gap-12]="!(player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split')"
+            [class.overflow-visible]="floatingMiniVideoActive() || (!player.stageOpen() && player.hasLiveStageMedia())"
+            [class.overflow-y-auto]="!floatingMiniVideoActive() && !(!player.stageOpen() && player.hasLiveStageMedia()) && (!player.lyricsOpen() || stageLyricsLayoutMode() === 'video-subtitle')"
+            [class.no-scrollbar]="!floatingMiniVideoActive() && !(!player.stageOpen() && player.hasLiveStageMedia()) && (!player.lyricsOpen() || stageLyricsLayoutMode() === 'video-subtitle')"
+            [class.overflow-hidden]="!floatingMiniVideoActive() && !(!player.stageOpen() && player.hasLiveStageMedia()) && player.lyricsOpen() && stageLyricsLayoutMode() !== 'video-subtitle'"
             [class.scale-100]="player.stageOpen()"
-            [class.scale-[0.975]]="!player.stageOpen()"
+            [class.scale-[0.975]]="!player.stageOpen() && !floatingMiniVideoActive() && !player.hasLiveStageMedia()"
           >
-            <!-- Player Column: Perfectly Centered Artwork / 16:9 Video + Width-Matched Controls -->
-            <div class="flex-1 min-w-0 flex flex-col items-center justify-center max-w-full">
-              <!-- Visual Frame: Persistent #ytHost Video (height+width locked 16:9) or 1200px HD Square Cover -->
+            <!-- Player Column: Centered Artwork / Single Persistent 16:9 Video + Controls (NEVER display:none while live media plays!) -->
+            <div
+              class="min-w-0 flex-col items-center justify-center max-w-full"
+              [class.flex]="floatingMiniVideoActive() || player.hasLiveStageMedia() || !player.lyricsOpen() || player.stageMode() === 'video'"
+              [class.flex-1]="!floatingMiniVideoActive() && (!player.lyricsOpen() || (player.lyricsOpen() && stageLyricsLayoutMode() === 'video-subtitle'))"
+              [class.w-0]="player.stageOpen() && player.lyricsOpen() && player.stageMode() === 'music' && player.hasLiveStageMedia()"
+              [class.h-0]="player.stageOpen() && player.lyricsOpen() && player.stageMode() === 'music' && player.hasLiveStageMedia()"
+              [class.overflow-visible]="player.stageOpen() && player.lyricsOpen() && player.stageMode() === 'music' && player.hasLiveStageMedia()"
+              [class.lg:h-auto]="player.stageOpen() && player.lyricsOpen() && player.stageMode() === 'music' && player.hasLiveStageMedia()"
+              [class.w-full]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+              [class.shrink-0]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+              [class.hidden]="!floatingMiniVideoActive() && !player.hasLiveStageMedia() && player.lyricsOpen() && player.stageMode() === 'music'"
+              [class.lg:flex]="player.stageOpen() && player.lyricsOpen()"
+              [class.lg:w-[380px]]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'full'"
+              [class.xl:w-[420px]]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'full'"
+              [class.lg:w-[62%]]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+              [class.xl:w-[64%]]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-split'"
+              [class.lg:shrink-0]="player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() !== 'video-subtitle'"
+            >
+              <!-- Isolated Persistent Media Viewport (Single <video> + #ytHost + Floating Mini-Player + Anti-Mute Geometry) -->
               <div class="relative w-full flex items-center justify-center">
-                <div
-                  class="rounded-[14px] sm:rounded-[18px] overflow-hidden bg-black shadow-[0_32px_90px_-14px_rgba(0,0,0,0.78)] ring-1 ring-white/20 transition-opacity duration-200"
-                  [class.a7-stage-video-frame]="player.stageMode() === 'video'"
-                  [class.relative]="player.stageMode() === 'video'"
-                  [class.absolute]="player.stageMode() !== 'video'"
-                  [class.w-1]="player.stageMode() !== 'video'"
-                  [class.h-1]="player.stageMode() !== 'video'"
-                  [class.opacity-100]="player.stageOpen() && player.stageMode() === 'video'"
-                  [class.opacity-0]="!(player.stageOpen() && player.stageMode() === 'video')"
-                  [class.pointer-events-none]="!(player.stageOpen() && player.stageMode() === 'video')"
-                >
-                  <div #ytHost class="a7-yt-slot w-full h-full"></div>
-                </div>
+                <app-stage-media-viewport
+                  class="contents"
+                  [track]="active"
+                  [showVideoVisual]="showStageVideoVisual()"
+                  [floatingMiniActive]="floatingMiniVideoActive()"
+                  [lyricsLayoutMode]="stageLyricsLayoutMode()"
+                  (openStage)="openStageFromFloatingVideo()"
+                  (dismissFloatingVideo)="dismissFloatingMiniVideo($event)"
+                />
 
-                @if (player.stageMode() === 'music') {
+                <!-- Zero-Black-Box Continuity: Album cover remains 100% visible until decoded video pixels are ready (showStageVideoVisual) -->
+                @if (player.stageOpen() && !showStageVideoVisual()) {
                   <div
                     class="a7-stage-artwork relative rounded-[14px] sm:rounded-[16px] overflow-hidden ring-1 ring-white/[0.14] transition-[transform,box-shadow,background-color] duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform select-none"
+                    [class.hidden]="player.lyricsOpen() && player.stageMode() === 'music'"
+                    [class.lg:block]="player.lyricsOpen() && player.stageMode() === 'music'"
                     [style.backgroundColor]="stagePalette().coverBacking"
                     [class.scale-100]="player.isPlaying()"
                     [class.scale-[0.93]]="!player.isPlaying()"
@@ -7047,35 +7043,57 @@ interface BrowseCategoryCard {
                       />
                     }
 
-                    @for (coverKey of [active.videoId + '|' + stageHdCoverUrl(active)]; track coverKey) {
-                      <div
-                        class="relative z-[1] w-full h-full transition-opacity duration-250 ease-out"
-                        [class.stage-cover-enter]="stageCoverReady()"
-                        [class.opacity-100]="stageCoverReady()"
-                        [class.opacity-0]="!stageCoverReady()"
-                      >
-                        <img
-                          [src]="stageHdCoverUrl(active)"
-                          [alt]="active.title"
-                          decoding="async"
-                          fetchpriority="high"
-                          referrerpolicy="no-referrer"
-                          (load)="onStageCoverLoad(stageHdCoverUrl(active))"
-                          (error)="onStageCoverLoad(stageHdCoverUrl(active))"
-                          class="w-full h-full object-cover"
-                          [class.scale-[1.35]]="isLetterboxedThumb(active)"
-                        />
-                      </div>
-                    }
+                    <div
+                      class="relative z-[1] w-full h-full transition-opacity duration-250 ease-out"
+                      [class.stage-cover-enter]="stageCoverReady()"
+                      [class.opacity-100]="stageCoverReady()"
+                      [class.opacity-0]="!stageCoverReady()"
+                    >
+                      <img
+                        [src]="stageHdCoverUrl(active)"
+                        [alt]="active.title"
+                        decoding="async"
+                        fetchpriority="high"
+                        referrerpolicy="no-referrer"
+                        (load)="onStageCoverLoad(stageHdCoverUrl(active))"
+                        (error)="onStageCoverLoad(stageHdCoverUrl(active))"
+                        class="w-full h-full object-cover"
+                        [class.scale-[1.35]]="isLetterboxedThumb(active)"
+                      />
+                    </div>
                   </div>
                 }
               </div>
 
+              <!-- Cinematic Subtitle Strip (Video + Subtitle Mode — directly below full-width 16:9 video, single shared sync engine) -->
+              @if (player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() === 'video-subtitle') {
+                <div class="w-full max-w-[820px] mt-3">
+                  <app-lyrics-overlay-view
+                    [active]="player.stageOpen() && player.lyricsOpen()"
+                    [track]="active"
+                    [coverUrl]="stageHdCoverUrl(active)"
+                    [palette]="stagePalette()"
+                    layoutMode="video-subtitle"
+                    (toggleSubtitleMode)="toggleStageVideoLyricsMode()"
+                    (closeLyrics)="player.setLyricsOpen(false)"
+                  />
+                </div>
+              }
+
+              <!-- Subtle preview-iframe reminder ONLY when running inside a sandboxed preview frame (window.self !== window.top) -->
+              @if (player.stageOpen() && showStageVideoVisual() && pip.isSandboxedPreview()) {
+                <p class="mt-2 text-center text-[11px] font-medium text-white/60 px-2">
+                  OS floating PiP requires opening <span class="text-white/85 font-semibold">music.a7guide.click</span> directly in Safari or Chrome.
+                </p>
+              }
+
               <!-- Directly Below Artwork / Video: Title, Actions, Thin Scrubber, Transport & Bottom Volume -->
               <div
                 class="space-y-2.5 sm:space-y-3"
-                [class.a7-stage-controls-music]="player.stageMode() === 'music'"
-                [class.a7-stage-controls-video]="player.stageMode() === 'video'"
+                [class.hidden]="!player.stageOpen() || (player.lyricsOpen() && (stageLyricsLayoutMode() === 'video-split' || player.stageMode() === 'music'))"
+                [class.lg:block]="player.stageOpen() && player.lyricsOpen() && (stageLyricsLayoutMode() === 'video-split' || player.stageMode() === 'music')"
+                [class.a7-stage-controls-music]="!showStageVideoVisual()"
+                [class.a7-stage-controls-video]="showStageVideoVisual()"
               >
                 <!-- Row 1: Title / Artist + Translucent Star & ••• Buttons -->
                 <div class="flex items-center justify-between gap-3">
@@ -7299,11 +7317,162 @@ interface BrowseCategoryCard {
                     <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z" />
                   </svg>
                 </div>
+
+                <!-- Row 5: Apple Music / Spotify Bottom Utility Bar (Synced Lyrics + Up Next) -->
+                <div class="flex items-center justify-around pt-1">
+                  <button
+                    type="button"
+                    (click)="player.toggleLyrics()"
+                    [attr.aria-pressed]="player.lyricsOpen()"
+                    aria-label="Toggle synced lyrics"
+                    title="Lyrics (L)"
+                    class="min-h-[44px] min-w-[44px] px-3.5 rounded-full inline-flex items-center justify-center gap-2 transition-colors cursor-pointer apple-press focus:outline-none focus-visible:ring-2 focus-visible:ring-white/55"
+                    [class.bg-white]="player.lyricsOpen()"
+                    [class.text-[#111113]]="player.lyricsOpen()"
+                    [class.text-white/75]="!player.lyricsOpen()"
+                    [class.hover:text-white]="!player.lyricsOpen()"
+                    [class.hover:bg-white/12]="!player.lyricsOpen()"
+                  >
+                    <svg class="w-[19px] h-[19px]" viewBox="0 0 24 24" [attr.fill]="player.lyricsOpen() ? 'currentColor' : 'none'" [attr.stroke]="player.lyricsOpen() ? 'none' : 'currentColor'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      @if (player.lyricsOpen()) {
+                        <path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm3 4.5v2h10v-2H7zm0 4v2h7v-2H7z" />
+                      } @else {
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                        <path d="M8 9h8" />
+                        <path d="M8 13h5" />
+                      }
+                    </svg>
+                    <span class="text-[12.5px] font-semibold whitespace-nowrap">Lyrics</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    (click)="toggleStageQueueFromStage()"
+                    [attr.aria-pressed]="stageQueueOpen() && !player.lyricsOpen()"
+                    aria-label="Toggle Up Next queue"
+                    class="min-h-[44px] min-w-[44px] px-3.5 rounded-full inline-flex items-center justify-center gap-2 transition-colors cursor-pointer apple-press focus:outline-none focus-visible:ring-2 focus-visible:ring-white/55"
+                    [class.bg-white]="stageQueueOpen() && !player.lyricsOpen()"
+                    [class.text-[#111113]]="stageQueueOpen() && !player.lyricsOpen()"
+                    [class.text-white/75]="!(stageQueueOpen() && !player.lyricsOpen())"
+                    [class.hover:text-white]="!(stageQueueOpen() && !player.lyricsOpen())"
+                    [class.hover:bg-white/12]="!(stageQueueOpen() && !player.lyricsOpen())"
+                  >
+                    <svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="8" x2="21" y1="6" y2="6" />
+                      <line x1="8" x2="21" y1="12" y2="12" />
+                      <line x1="8" x2="21" y1="18" y2="18" />
+                      <line x1="3" x2="3.01" y1="6" y2="6" />
+                      <line x1="3" x2="3.01" y1="12" y2="12" />
+                      <line x1="3" x2="3.01" y1="18" y2="18" />
+                    </svg>
+                    <span class="text-[12.5px] font-semibold whitespace-nowrap">Up Next</span>
+                  </button>
+                </div>
               </div>
             </div>
 
+            <!-- Spotify / Apple Music Synced Lyrics View (Full-screen on Music, Split Theater on Video Split; unmounted when Subtitle Strip is active) -->
+            @if (player.stageOpen() && player.lyricsOpen() && stageLyricsLayoutMode() !== 'video-subtitle') {
+              <div
+                class="w-full flex flex-col min-h-0"
+                [class.flex-1]="stageLyricsLayoutMode() === 'video-split'"
+                [class.h-full]="stageLyricsLayoutMode() === 'full'"
+                [class.lg:flex-1]="stageLyricsLayoutMode() === 'full'"
+                [class.lg:max-w-[700px]]="stageLyricsLayoutMode() === 'full'"
+                [class.lg:w-[38%]]="stageLyricsLayoutMode() === 'video-split'"
+                [class.xl:w-[36%]]="stageLyricsLayoutMode() === 'video-split'"
+                [class.lg:max-w-[460px]]="stageLyricsLayoutMode() === 'video-split'"
+                [class.lg:h-[calc(100dvh-100px)]]="true"
+              >
+                <app-lyrics-overlay-view
+                  class="flex-1 min-h-0 flex flex-col"
+                  [active]="player.stageOpen() && player.lyricsOpen()"
+                  [track]="active"
+                  [coverUrl]="stageHdCoverUrl(active)"
+                  [palette]="stagePalette()"
+                  [layoutMode]="stageLyricsLayoutMode()"
+                  (toggleSubtitleMode)="toggleStageVideoLyricsMode()"
+                  (closeLyrics)="player.setLyricsOpen(false)"
+                />
+
+                <!-- Compact Mobile Thumb-Zone Mini Transport inside Full-Screen Lyrics View -->
+                <div class="lg:hidden shrink-0 px-4 pt-2 pb-2 space-y-2.5 border-t border-white/10">
+                  <div class="relative w-full h-[4px] rounded-full bg-white/25 flex items-center">
+                    <div
+                      class="h-full rounded-full bg-white pointer-events-none transition-[width] duration-75"
+                      [style.width.%]="player.progressPercent()"
+                    ></div>
+                    <input
+                      type="range"
+                      min="0"
+                      [max]="player.duration()"
+                      [value]="player.currentTime()"
+                      (input)="onSeekInput($event)"
+                      aria-label="Seek track"
+                      class="absolute -inset-y-3 inset-x-0 w-full opacity-0 cursor-pointer"
+                    />
+                  </div>
+                  <div class="flex items-center justify-between gap-3">
+                    <span class="text-[11px] font-medium tabular-nums text-white/65 w-11">
+                      {{ player.formattedCurrentTime() }}
+                    </span>
+                    <div class="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        (click)="player.previous()"
+                        aria-label="Previous"
+                        class="w-10 h-10 rounded-full hover:bg-white/10 text-white flex items-center justify-center cursor-pointer apple-press"
+                      >
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        (click)="player.togglePlay()"
+                        [attr.aria-label]="player.isPlaying() ? 'Pause' : 'Play'"
+                        class="w-11 h-11 rounded-full bg-white text-[#111113] flex items-center justify-center shadow-md cursor-pointer apple-press"
+                      >
+                        @if (player.isPlaying()) {
+                          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <rect x="6" y="4" width="4.4" height="16" rx="1.2" />
+                            <rect x="13.6" y="4" width="4.4" height="16" rx="1.2" />
+                          </svg>
+                        } @else {
+                          <svg class="w-5 h-5 ml-0.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <path d="M7 4.8v14.4c0 .9 1 1.45 1.78.98l11.2-7.2a1.15 1.15 0 0 0 0-1.96l-11.2-7.2C8 3.35 7 3.9 7 4.8z" />
+                          </svg>
+                        }
+                      </button>
+                      <button
+                        type="button"
+                        (click)="player.next()"
+                        aria-label="Next"
+                        class="w-10 h-10 rounded-full hover:bg-white/10 text-white flex items-center justify-center cursor-pointer apple-press"
+                      >
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" />
+                        </svg>
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      (click)="player.setLyricsOpen(false)"
+                      [attr.aria-pressed]="player.lyricsOpen()"
+                      aria-label="Return to cover view"
+                      class="w-10 h-10 rounded-full bg-white text-[#111113] flex items-center justify-center cursor-pointer apple-press"
+                    >
+                      <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm3 4.5v2h10v-2H7zm0 4v2h7v-2H7z" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            }
+
             <!-- Optional Right Translucent Up Next Panel inside Full-Screen Stage -->
-            @if (stageQueueOpen()) {
+            @if (player.stageOpen() && stageQueueOpen() && !player.lyricsOpen()) {
               <aside
                 aria-label="Full-screen Up Next"
                 class="hidden md:flex flex-col w-[320px] max-h-[72vh] rounded-[22px] bg-black/25 backdrop-blur-2xl border border-white/15 overflow-hidden shadow-2xl"
@@ -7643,14 +7812,18 @@ interface BrowseCategoryCard {
       <!-- ─── OFFLINE LOCAL PC VIDEO CINEMA PLAYER MODAL ─── -->
       @if (activeLocalVideo(); as locVid) {
         <div
+          tabindex="-1"
           class="fixed inset-0 z-[60] flex items-center justify-center p-4 sm:p-6 bg-black/80 backdrop-blur-2xl animate-[fadeIn_160ms_ease-out]"
           (click)="closeLocalVideo()"
+          (keydown.escape)="closeLocalVideo()"
         >
           <div
             role="dialog"
             aria-modal="true"
+            tabindex="-1"
             [attr.aria-label]="'Offline video player for ' + locVid.item.title"
             (click)="$event.stopPropagation()"
+            (keydown)="$event.stopPropagation()"
             class="w-full max-w-5xl rounded-[24px] bg-[#111114]/92 ring-1 ring-white/15 shadow-[0_32px_90px_-14px_rgba(0,0,0,0.85)] overflow-hidden text-white"
           >
             <div class="px-5 py-3.5 flex items-center justify-between gap-3 border-b border-white/10">
@@ -7667,43 +7840,82 @@ interface BrowseCategoryCard {
                   {{ locVid.item.artist }} &middot; {{ locVid.item.bitrateLabel }} &middot; {{ locVid.item.fileSizeLabel }}
                 </p>
               </div>
-              <button
-                type="button"
-                (click)="closeLocalVideo()"
-                aria-label="Close offline video player"
-                class="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors cursor-pointer shrink-0"
-              >
-                <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
-                </svg>
-              </button>
+              <div class="flex items-center gap-2 shrink-0">
+                @if (pip.isSupported()) {
+                  <button
+                    type="button"
+                    (click)="pip.togglePictureInPicture(localVideoEl)"
+                    [attr.aria-pressed]="pip.isPiPOpen()"
+                    aria-label="Float video in Picture-in-Picture"
+                    title="Picture-in-Picture"
+                    class="h-9 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-semibold transition-colors cursor-pointer"
+                    [class.bg-white]="pip.isPiPOpen()"
+                    [class.text-[#111114]]="pip.isPiPOpen()"
+                    [class.bg-white/10]="!pip.isPiPOpen()"
+                    [class.hover:bg-white/20]="!pip.isPiPOpen()"
+                    [class.text-white]="!pip.isPiPOpen()"
+                  >
+                    <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="14" rx="2" />
+                      <rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor" stroke="none" />
+                    </svg>
+                    <span>PiP</span>
+                  </button>
+                }
+                <button
+                  type="button"
+                  (click)="closeLocalVideo()"
+                  aria-label="Close offline video player"
+                  class="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 6 6 18" />
+                    <path d="m6 6 12 12" />
+                  </svg>
+                </button>
+              </div>
             </div>
             <div class="bg-black flex items-center justify-center">
               <video
+                #localVideoEl
                 [src]="locVid.url"
                 controls
                 autoplay
                 playsinline
+                webkit-playsinline="true"
                 class="w-full max-h-[76vh] bg-black focus:outline-none"
               ></video>
             </div>
           </div>
         </div>
       }
+
+      <!-- Non-Intrusive Offline Connectivity Indicator (PWA) -->
+      @if (!pwa.isOnline()) {
+        <div
+          role="status"
+          aria-live="polite"
+          class="fixed bottom-24 left-4 z-[55] flex items-center gap-2 rounded-full bg-[#16161b]/95 border border-white/15 px-3.5 py-1.5 text-[12px] font-semibold text-white shadow-lg"
+        >
+          <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse" aria-hidden="true"></span>
+          <span>Offline Mode &middot; Local library ready</span>
+        </div>
+      }
     </div>
   `,
 })
-export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
+export class ListenPage implements OnInit, OnDestroy {
   private readonly platformId = inject(PLATFORM_ID);
   readonly music = inject(MusicEngine);
   readonly player = inject(PlayerEngine);
   readonly theme = inject(ThemeState);
   readonly cloud = inject(CloudAccountService);
   readonly downloads = inject(LocalDownloadEngine);
+  readonly pip = inject(PipController);
+  readonly pwa = inject(PwaInstall);
 
   readonly downloadFilterQuery = signal('');
-  readonly downloadMediaFilter = signal<'all' | 'audio' | 'video'>('all');
+  readonly downloadMediaFilter = signal<'app_music' | 'imported' | 'video'>('app_music');
   readonly activeLocalVideo = signal<{item: LocalDownloadedTrack; url: string} | null>(null);
 
   readonly downloadModeOptions: {id: DownloadMediaMode; label: string}[] = [
@@ -7724,22 +7936,46 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
   readonly filteredDownloads = computed(() => {
     const q = this.downloadFilterQuery().trim().toLowerCase();
     const kind = this.downloadMediaFilter();
-    const list = this.downloads.downloadedTracks();
+    const list =
+      kind === 'video'
+        ? this.downloads.downloadedVideos()
+        : kind === 'imported'
+          ? this.downloads.importedDownloads()
+          : this.downloads.appMusicDownloads();
     return list.filter((t) => {
-      const itemKind = t.mediaKind ?? 'audio';
-      if (kind !== 'all' && itemKind !== kind) return false;
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
         t.artist.toLowerCase().includes(q) ||
         (t.album ?? '').toLowerCase().includes(q) ||
-        (t.bitrateLabel ?? '').toLowerCase().includes(q)
+        (t.bitrateLabel ?? '').toLowerCase().includes(q) ||
+        (t.source ?? '').toLowerCase().includes(q)
       );
     });
   });
 
-  readonly ytHostRef = viewChild<ElementRef<HTMLElement>>('ytHost');
+  private readonly localVideoRef = viewChild<ElementRef<HTMLVideoElement>>('localVideoEl');
   private readonly mainScrollRef = viewChild<ElementRef<HTMLElement>>('mainScroll');
+
+  readonly stageLyricsLayoutMode = computed<'full' | 'video-split' | 'video-subtitle'>(() => {
+    if (this.player.stageMode() !== 'video') {
+      return 'full';
+    }
+    return this.player.videoLyricsMode() === 'subtitle' ? 'video-subtitle' : 'video-split';
+  });
+
+  readonly showStageVideoVisual = computed(
+    () => this.player.stageMode() === 'video' && this.player.stageVideoReady(),
+  );
+
+  readonly floatingMiniVideoActive = computed(
+    () =>
+      !this.player.stageOpen() &&
+      this.player.stageMode() === 'video' &&
+      this.player.stageVideoReady() &&
+      Boolean(this.player.currentTrack()) &&
+      !this.pip.isPiPOpen(),
+  );
 
   readonly activeTab = signal<PlayerTab>('new');
   readonly tabHistory = signal<PlayerTab[]>(['new']);
@@ -7778,6 +8014,10 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
   readonly albumAtmosphere = signal<ArtistAtmosphere | null>(null);
   readonly playlistAtmosphere = signal<ArtistAtmosphere | null>(null);
   readonly stagePalette = signal<CoverFluidPalette>(createDefaultCoverFluidPalette());
+  readonly stageLyricsGradient = computed(() => {
+    const p = this.stagePalette();
+    return `linear-gradient(155deg, ${p.c1} 0%, ${p.c2} 44%, ${p.c3} 78%, ${p.baseBg} 100%)`;
+  });
   readonly stageCoverSrc = signal<string>('');
   readonly stagePrevCoverSrc = signal<string>('');
   readonly stagePrevCoverLetterboxed = signal<boolean>(false);
@@ -7842,11 +8082,30 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
   });
 
   constructor() {
-    // Reactively attach persistent YouTube Cinema host as soon as the first track mounts `.a7-stage-shell`
+    // Attach active HTML5 <video> element (Offline PC Video OR Primary Stage H.264 Video) to PipController & PlayerEngine clock
     effect(() => {
-      const el = this.ytHostRef()?.nativeElement;
-      if (el && isPlatformBrowser(this.platformId)) {
-        this.player.registerYoutubeHost(el);
+      const locVid = this.activeLocalVideo();
+      const localEl = this.localVideoRef()?.nativeElement ?? null;
+      const directUrl = this.player.stageVideoUrl();
+      const directReady = this.player.stageVideoReady();
+      const directEl = this.player.stageDirectVideoElement();
+      const track = this.player.currentTrack();
+      if (!isPlatformBrowser(this.platformId)) return;
+
+      if (locVid && localEl) {
+        this.pip.attachVideoElement(localEl, {
+          title: locVid.item.title,
+          artist: locVid.item.artist,
+          coverUrl: locVid.item.thumbnail,
+        });
+      } else if (directUrl && directReady && directEl && track) {
+        this.pip.attachVideoElement(directEl, {
+          title: track.title,
+          artist: track.artist,
+          coverUrl: track.thumbnail,
+        });
+      } else if (!locVid && (!directUrl || !directReady)) {
+        this.pip.attachVideoElement(null);
       }
     });
 
@@ -7962,6 +8221,33 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  onSelectStageVideoMode(): void {
+    this.player.setStageMode('video');
+  }
+
+  openStageFromFloatingVideo(): void {
+    this.player.openStage();
+  }
+
+  dismissFloatingMiniVideo(event: Event): void {
+    event.stopPropagation();
+    this.player.setStageMode('music');
+  }
+
+  toggleStageVideoLyricsMode(): void {
+    const next = this.player.videoLyricsMode() === 'subtitle' ? 'split' : 'subtitle';
+    this.player.setVideoLyricsMode(next);
+  }
+
+  toggleStageQueueFromStage(): void {
+    if (this.player.lyricsOpen()) {
+      this.player.setLyricsOpen(false);
+      this.stageQueueOpen.set(true);
+      return;
+    }
+    this.stageQueueOpen.set(!this.stageQueueOpen());
+  }
+
   onStageKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape') {
       if (this.activeLocalVideo()) {
@@ -7978,7 +8264,11 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
     if (!this.player.stageOpen()) return;
     if (event.key === 'Escape') {
       event.preventDefault();
-      this.player.closeStage();
+      if (this.player.lyricsOpen()) {
+        this.player.setLyricsOpen(false);
+      } else {
+        this.player.closeStage();
+      }
       return;
     }
     const target = event.target as HTMLElement | null;
@@ -7989,6 +8279,9 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
     if (event.code === 'Space') {
       event.preventDefault();
       this.player.togglePlay();
+    } else if ((event.key === 'l' || event.key === 'L') && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      this.player.toggleLyrics();
     } else if (event.key === 'ArrowRight' && !event.altKey && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
       this.player.next();
@@ -8079,20 +8372,9 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
     });
   }
 
-  ngAfterViewInit(): void {
-    const el = this.ytHostRef()?.nativeElement;
-    if (el) {
-      this.player.registerYoutubeHost(el);
-    }
-  }
-
   ngOnDestroy(): void {
     if (isPlatformBrowser(this.platformId)) {
       window.removeEventListener('online', this.onWindowOnline);
-    }
-    const el = this.ytHostRef()?.nativeElement;
-    if (el) {
-      this.player.detachYoutubeHost(el);
     }
     if (this.searchDebounceTimer !== null) {
       clearTimeout(this.searchDebounceTimer);
@@ -8945,7 +9227,12 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   closeLocalVideo(): void {
+    const prev = this.activeLocalVideo();
+    this.pip.attachVideoElement(null);
     this.activeLocalVideo.set(null);
+    if (prev?.url) {
+      this.downloads.revokePlaybackObjectUrl(prev.url);
+    }
   }
 
   onDownloadFilterInput(event: Event): void {
@@ -8990,6 +9277,10 @@ export class ListenPage implements OnInit, AfterViewInit, OnDestroy {
     } else {
       this.player.playCollection(playableList, 0);
     }
+  }
+
+  onSmartDownloadCompleted(kind: 'audio' | 'video'): void {
+    this.downloadMediaFilter.set(kind === 'video' ? 'video' : 'imported');
   }
 
   playVideoAndClose(track: Track): void {

@@ -82,6 +82,11 @@ export interface LocalDownloadedTrack {
   explicit?: boolean;
   isSquareArt?: boolean;
   palette: AtmosphericPalette;
+  origin?: 'app' | 'imported';
+  relativePath?: string;
+  platform?: string;
+  collectionTitle?: string;
+  hasOfflineBlob?: boolean;
 }
 
 export interface DownloadJobProgress {
@@ -146,6 +151,7 @@ interface FsDirectoryHandle {
   readonly name: string;
   queryPermission?(opts: {mode: 'read' | 'readwrite'}): Promise<'granted' | 'denied' | 'prompt'>;
   requestPermission?(opts: {mode: 'read' | 'readwrite'}): Promise<'granted' | 'denied' | 'prompt'>;
+  getDirectoryHandle(name: string, opts?: {create?: boolean}): Promise<FsDirectoryHandle>;
   getFileHandle(name: string, opts?: {create?: boolean}): Promise<FsFileHandle>;
   removeEntry(name: string): Promise<void>;
   values?(): AsyncIterable<FsFileHandle | FsDirectoryHandle>;
@@ -160,7 +166,9 @@ interface DirectoryPickerWindow extends Window {
 }
 
 const IDB_NAME = 'a7music_local_pc_storage_v1';
+const IDB_VERSION = 2;
 const IDB_STORE_HANDLES = 'fs_handles';
+const IDB_STORE_BLOBS = 'offline_blobs';
 const IDB_KEY_DIR = 'download_directory';
 const MANIFEST_FILENAME = '.a7music-downloads.json';
 const STORAGE_FORMAT_KEY = 'a7music_dl_format_v1';
@@ -188,6 +196,8 @@ export class LocalDownloadEngine {
   private readonly musicEngine = inject(MusicEngine);
 
   private dirHandle: FsDirectoryHandle | null = null;
+  private readonly subfolderCache = new Map<string, Promise<FsDirectoryHandle>>();
+  private manifestWriteQueue: Promise<void> = Promise.resolve();
   private readonly inFlightAborts = new Map<string, AbortController>();
   private readonly objectUrlCache = new Map<string, string>();
   private readonly formatCache = new Map<string, {ts: number; data: VideoFormatsResponse}>();
@@ -196,6 +206,7 @@ export class LocalDownloadEngine {
 
   // ─── Reactive State Signals ────────────────────────────────────────
   readonly fsApiSupported = signal<boolean>(false);
+  readonly isIframeRestricted = signal<boolean>(false);
   readonly folderName = signal<string | null>(null);
   readonly folderPermission = signal<'none' | 'prompt' | 'granted'>('none');
   readonly preferredFormat = signal<DownloadAudioFormat>('m4a');
@@ -212,10 +223,18 @@ export class LocalDownloadEngine {
   readonly downloadedAudio = computed(() =>
     this.downloadedTracks().filter((t) => (t.mediaKind ?? 'audio') === 'audio'),
   );
+  readonly appMusicDownloads = computed(() =>
+    this.downloadedAudio().filter((t) => (t.origin ?? 'app') !== 'imported'),
+  );
+  readonly importedDownloads = computed(() =>
+    this.downloadedAudio().filter((t) => t.origin === 'imported'),
+  );
   readonly downloadedVideos = computed(() =>
     this.downloadedTracks().filter((t) => t.mediaKind === 'video'),
   );
   readonly audioCount = computed(() => this.downloadedAudio().length);
+  readonly appMusicCount = computed(() => this.appMusicDownloads().length);
+  readonly importedCount = computed(() => this.importedDownloads().length);
   readonly videoCount = computed(() => this.downloadedVideos().length);
   readonly totalBytes = computed(() =>
     this.downloadedTracks().reduce((sum, t) => sum + (t.fileSizeBytes || 0), 0),
@@ -253,7 +272,15 @@ export class LocalDownloadEngine {
   constructor() {
     if (isPlatformBrowser(this.platformId)) {
       const win = window as DirectoryPickerWindow;
-      this.fsApiSupported.set(typeof win.showDirectoryPicker === 'function');
+      const hasApi = typeof win.showDirectoryPicker === 'function';
+      let inIframe = false;
+      try {
+        inIframe = window.self !== window.top;
+      } catch {
+        inIframe = true;
+      }
+      this.isIframeRestricted.set(inIframe);
+      this.fsApiSupported.set(hasApi && !inIframe);
       this.restorePreferences();
       void this.hydrateSavedFolder();
     }
@@ -453,14 +480,15 @@ export class LocalDownloadEngine {
   // ─── PC Folder Selection & Permission Management ───────────────────
 
   private async ensureFolderReady(): Promise<boolean> {
-    if (!this.fsApiSupported()) return true;
+    if (!this.fsApiSupported() || this.isIframeRestricted()) return true;
     if (this.folderPermission() === 'none' || !this.dirHandle) {
-      const picked = await this.chooseDownloadFolder();
-      return picked && Boolean(this.dirHandle);
+      await this.chooseDownloadFolder();
+      // Never block downloads if user skips or iframe restricts PC folder — fall back to Browser Offline Library
+      return true;
     }
     if (this.folderPermission() === 'prompt') {
-      const granted = await this.requestFolderPermission();
-      return granted && Boolean(this.dirHandle);
+      await this.requestFolderPermission();
+      return true;
     }
     return true;
   }
@@ -468,8 +496,12 @@ export class LocalDownloadEngine {
   async chooseDownloadFolder(): Promise<boolean> {
     if (!isPlatformBrowser(this.platformId)) return false;
     const win = window as DirectoryPickerWindow;
+    if (this.isIframeRestricted()) {
+      this.flashStatus('Using Browser Offline Library — open in a standalone tab to link a PC folder.');
+      return false;
+    }
     if (typeof win.showDirectoryPicker !== 'function') {
-      this.flashStatus('Your browser saves downloads directly to your default PC Downloads folder.');
+      this.flashStatus('Using Browser Offline Library for offline playback.');
       return false;
     }
 
@@ -480,18 +512,33 @@ export class LocalDownloadEngine {
         startIn: 'music',
       });
       this.revokeAllObjectUrls();
+      this.subfolderCache.clear();
       this.dirHandle = handle;
       this.folderName.set(handle.name);
       this.folderPermission.set('granted');
       await this.saveHandleToIdb(handle);
       await this.syncManifestFromFolder();
-      this.flashStatus(`Download folder set to "${handle.name}" on your PC`);
+      this.flashStatus(`PC Folder connected: "${handle.name}"`);
       return true;
     } catch (err) {
-      const name = (err as {name?: string})?.name;
-      if (name !== 'AbortError') {
-        this.flashStatus('Could not access that folder. Please choose another PC folder.');
+      const e = err as {name?: string; message?: string};
+      const name = e?.name || '';
+      const msg = (e?.message || '').toLowerCase();
+      if (name === 'AbortError') {
+        return false;
       }
+      if (
+        name === 'SecurityError' ||
+        name === 'NotAllowedError' ||
+        msg.includes('sub frame') ||
+        msg.includes('cross origin')
+      ) {
+        this.isIframeRestricted.set(true);
+        this.fsApiSupported.set(false);
+        this.flashStatus('Using Browser Offline Library — open in a standalone tab to link a PC folder.');
+        return false;
+      }
+      this.flashStatus('Saved to Browser Offline Library instead.');
       return false;
     }
   }
@@ -519,6 +566,7 @@ export class LocalDownloadEngine {
 
   async clearFolderSelection(): Promise<void> {
     this.revokeAllObjectUrls();
+    this.subfolderCache.clear();
     this.dirHandle = null;
     this.folderName.set(null);
     this.folderPermission.set('none');
@@ -842,14 +890,26 @@ export class LocalDownloadEngine {
       });
       const writtenBytes = finalBytes.byteLength;
 
+      let hasOfflineBlob = false;
+      let savedToPc = false;
       if (useDirectFs && this.dirHandle) {
-        const fileHandle = await this.dirHandle.getFileHandle(fileName, {create: true});
-        writable = await fileHandle.createWritable();
-        await writable.write(finalBytes);
-        await writable.close();
-        writable = null;
-      } else {
-        this.triggerBrowserBlobDownload(finalBytes, mimeType, fileName);
+        try {
+          const fileHandle = await this.dirHandle.getFileHandle(fileName, {create: true});
+          writable = await fileHandle.createWritable();
+          await writable.write(finalBytes);
+          await writable.close();
+          writable = null;
+          savedToPc = true;
+        } catch {
+          writable = null;
+        }
+      }
+      if (!savedToPc) {
+        const blob = new Blob([finalBytes.buffer as ArrayBuffer], {type: mimeType});
+        hasOfflineBlob = await this.saveOfflineBlob(fileName, blob);
+        if (!this.isIframeRestricted()) {
+          this.triggerBrowserBlobDownload(finalBytes, mimeType, fileName);
+        }
       }
 
       const record: LocalDownloadedTrack = {
@@ -873,13 +933,14 @@ export class LocalDownloadEngine {
         fileSizeBytes: writtenBytes,
         fileSizeLabel: this.formatBytes(writtenBytes),
         downloadedAt: Date.now(),
-        folderName: this.folderName() ?? 'Downloads',
+        folderName: savedToPc ? (this.folderName() ?? 'PC Folder') : 'Browser Library',
+        hasOfflineBlob,
         explicit: track.explicit,
         isSquareArt: track.isSquareArt,
         palette: track.palette,
       };
 
-      await this.upsertDownloadedRecord(record, useDirectFs);
+      await this.upsertDownloadedRecord(record, savedToPc);
       this.clearJob(jobId);
       this.flashStatus(`Saved "${track.title}" to ${record.folderName}`);
       return record;
@@ -1260,18 +1321,25 @@ export class LocalDownloadEngine {
   }
 
   async removeDownload(item: LocalDownloadedTrack): Promise<void> {
+    const cacheKey = item.relativePath || item.fileName;
+    this.revokeObjectUrl(cacheKey);
     this.revokeObjectUrl(item.fileName);
     this.revokeObjectUrl(item.id);
 
     if (this.dirHandle && this.folderPermission() === 'granted') {
       try {
-        await this.dirHandle.removeEntry(item.fileName);
+        await this.removeFileAtRelativePath(cacheKey);
       } catch {
         // File may already have been moved or deleted by user in Explorer
       }
     }
+    if (item.hasOfflineBlob) {
+      await this.deleteOfflineBlob(cacheKey);
+    }
 
-    const nextList = this.downloadedTracks().filter((x) => x.fileName !== item.fileName);
+    const nextList = this.downloadedTracks().filter(
+      (x) => (x.relativePath || x.fileName) !== cacheKey && x.id !== item.id,
+    );
     this.downloadedTracks.set(nextList);
 
     if (this.dirHandle && this.folderPermission() === 'granted') {
@@ -1279,23 +1347,168 @@ export class LocalDownloadEngine {
     } else {
       this.saveFallbackList(nextList);
     }
-    this.flashStatus(`Removed "${item.title}" from PC downloads`);
+    this.flashStatus(`Removed "${item.title}" from downloads`);
+  }
+
+  // ─── Smart Link Subfolder & Offline Blob Storage Helpers ───────────
+
+  hasGrantedFolder(): boolean {
+    return Boolean(this.dirHandle && this.folderPermission() === 'granted');
+  }
+
+  getActiveFolderName(): string {
+    return this.dirHandle?.name || this.folderName() || 'Web Offline Library';
+  }
+
+  private getOrCreateSubfolderHandle(safeSegments: string[]): Promise<FsDirectoryHandle> {
+    if (!this.dirHandle) {
+      return Promise.reject(new Error('No directory handle'));
+    }
+    if (safeSegments.length === 0) {
+      return Promise.resolve(this.dirHandle);
+    }
+    const pathKey = safeSegments.join('/');
+    const cached = this.subfolderCache.get(pathKey);
+    if (cached) return cached;
+
+    const rootDir = this.dirHandle;
+    const pending = (async (): Promise<FsDirectoryHandle> => {
+      const parentDir =
+        safeSegments.length > 1
+          ? await this.getOrCreateSubfolderHandle(safeSegments.slice(0, -1))
+          : rootDir;
+      return parentDir.getDirectoryHandle(safeSegments[safeSegments.length - 1], {create: true});
+    })();
+
+    this.subfolderCache.set(pathKey, pending);
+    pending.catch(() => {
+      if (this.subfolderCache.get(pathKey) === pending) {
+        this.subfolderCache.delete(pathKey);
+      }
+    });
+    return pending;
+  }
+
+  async createSubfolderWritable(
+    subfolderSegments: string[],
+    fileName: string,
+  ): Promise<{writable: FsWritableStream; relativePath: string} | null> {
+    if (!this.dirHandle || this.folderPermission() !== 'granted') return null;
+    try {
+      const safeSegments = subfolderSegments
+        .map((s) => this.sanitizePathSegment(s, 70))
+        .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+      const safeFile = this.sanitizePathSegment(fileName, 120) || 'A7 Music Media.m4a';
+
+      const targetDir = await this.getOrCreateSubfolderHandle(safeSegments);
+      const fh = await targetDir.getFileHandle(safeFile, {create: true});
+      const writable = await fh.createWritable();
+      const relativePath = safeSegments.length > 0 ? `${safeSegments.join('/')}/${safeFile}` : safeFile;
+      return {writable, relativePath};
+    } catch {
+      return null;
+    }
+  }
+
+  async removeFileAtRelativePath(relativePath: string): Promise<void> {
+    if (!this.dirHandle || this.folderPermission() !== 'granted') return;
+    const parts = relativePath.split('/').filter(Boolean);
+    if (parts.length === 0) return;
+    let targetDir = this.dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      targetDir = await targetDir.getDirectoryHandle(parts[i]);
+    }
+    await targetDir.removeEntry(parts[parts.length - 1]);
+  }
+
+  async saveOfflineBlob(key: string, blob: Blob): Promise<boolean> {
+    if (!isPlatformBrowser(this.platformId)) return false;
+    try {
+      const db = await this.openIdb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE_BLOBS, 'readwrite');
+        tx.objectStore(IDB_STORE_BLOBS).put(blob, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async readOfflineBlob(key: string): Promise<Blob | null> {
+    if (!isPlatformBrowser(this.platformId)) return null;
+    try {
+      const db = await this.openIdb();
+      const blob = await new Promise<Blob | null>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE_BLOBS, 'readonly');
+        const req = tx.objectStore(IDB_STORE_BLOBS).get(key);
+        req.onsuccess = () => resolve((req.result as Blob | undefined) ?? null);
+        req.onerror = () => reject(req.error);
+      });
+      db.close();
+      return blob;
+    } catch {
+      return null;
+    }
+  }
+
+  private async deleteOfflineBlob(key: string): Promise<void> {
+    if (!isPlatformBrowser(this.platformId)) return;
+    try {
+      const db = await this.openIdb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE_BLOBS, 'readwrite');
+        tx.objectStore(IDB_STORE_BLOBS).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  async registerExternalDownload(record: LocalDownloadedTrack): Promise<void> {
+    const useDirectFs = this.hasGrantedFolder() && !record.hasOfflineBlob;
+    await this.upsertDownloadedRecord(record, useDirectFs);
+    if (!useDirectFs) {
+      this.saveFallbackList(this.downloadedTracks());
+    }
+  }
+
+  triggerExternalBrowserDownload(blob: Blob, fileName: string): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = this.sanitizePathSegment(fileName, 120) || 'A7 Music Media';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 15_000);
+  }
+
+  notifyUser(message: string): void {
+    this.flashStatus(message);
   }
 
   // ─── Offline Local Disk Playback (Music + Video) ───────────────────
 
   async getLocalPlaybackUrl(track: Track): Promise<LocalPlaybackSource | null> {
-    if (!isPlatformBrowser(this.platformId) || !this.dirHandle) return null;
+    if (!isPlatformBrowser(this.platformId)) return null;
     const record = this.getDownloadedRecord(track, 'audio');
     if (!record) return null;
     return this.getLocalMediaUrlForRecord(record);
   }
 
   async getLocalMediaUrlForRecord(record: LocalDownloadedTrack): Promise<LocalPlaybackSource | null> {
-    if (!isPlatformBrowser(this.platformId) || !this.dirHandle) return null;
-    if (this.folderPermission() !== 'granted') return null;
+    if (!isPlatformBrowser(this.platformId)) return null;
 
-    const cacheKey = record.fileName;
+    const cacheKey = record.relativePath || record.fileName;
     const cachedUrl = this.objectUrlCache.get(cacheKey);
     if (cachedUrl) {
       return {
@@ -1308,23 +1521,85 @@ export class LocalDownloadEngine {
       };
     }
 
-    try {
-      const fh = await this.dirHandle.getFileHandle(record.fileName);
-      const file = await fh.getFile();
-      if (file.size < 10_000) return null;
-      const objUrl = URL.createObjectURL(file);
-      this.objectUrlCache.set(cacheKey, objUrl);
+    if (this.dirHandle && this.folderPermission() === 'granted') {
+      try {
+        const fh = await this.getFileHandleByRelativePath(cacheKey);
+        const file = await fh.getFile();
+        if (file.size >= 4096) {
+          const objUrl = URL.createObjectURL(file);
+          this.rememberObjectUrl(cacheKey, objUrl);
+          return {
+            objectUrl: objUrl,
+            codecLabel: record.codecLabel,
+            bitrateLabel: record.bitrateLabel,
+            ext: record.ext,
+            fileSizeBytes: file.size,
+            mediaKind: record.mediaKind ?? 'audio',
+          };
+        }
+      } catch {
+        // Fall through to IndexedDB offline blob cache if available
+      }
+    }
+
+    const blob = await this.readOfflineBlob(cacheKey);
+    if (blob && blob.size >= 4096) {
+      const objUrl = URL.createObjectURL(blob);
+      this.rememberObjectUrl(cacheKey, objUrl);
       return {
         objectUrl: objUrl,
         codecLabel: record.codecLabel,
         bitrateLabel: record.bitrateLabel,
         ext: record.ext,
-        fileSizeBytes: file.size,
+        fileSizeBytes: blob.size,
         mediaKind: record.mediaKind ?? 'audio',
       };
-    } catch {
-      return null;
     }
+
+    return null;
+  }
+
+  /**
+   * Immediately revokes a previously allocated Blob URL (e.g. when switching tracks or closing
+   * an offline video) so browser memory stays flat over multi-hour playback sessions.
+   */
+  revokePlaybackObjectUrl(url: string | null | undefined): void {
+    if (!url || !isPlatformBrowser(this.platformId)) return;
+    if (!url.startsWith('blob:')) return;
+    for (const [key, value] of this.objectUrlCache.entries()) {
+      if (value === url) {
+        this.objectUrlCache.delete(key);
+        break;
+      }
+    }
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked URL
+    }
+  }
+
+  private rememberObjectUrl(cacheKey: string, objUrl: string): void {
+    // Keep at most 4 live object URLs in memory at once
+    if (this.objectUrlCache.size >= 4) {
+      const oldestKey = this.objectUrlCache.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== cacheKey) {
+        this.revokeObjectUrl(oldestKey);
+      }
+    }
+    this.objectUrlCache.set(cacheKey, objUrl);
+  }
+
+  private async getFileHandleByRelativePath(relativePath: string): Promise<FsFileHandle> {
+    if (!this.dirHandle) {
+      throw new Error('No folder handle');
+    }
+    const parts = relativePath.split('/').filter(Boolean);
+    let targetDir = this.dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      targetDir = await targetDir.getDirectoryHandle(parts[i]);
+    }
+    return targetDir.getFileHandle(parts[parts.length - 1]);
   }
 
   toPlayableTrack(item: LocalDownloadedTrack): Track {
@@ -1434,7 +1709,10 @@ export class LocalDownloadEngine {
     }
     try {
       const saved = await this.readHandleFromIdb();
-      if (!saved) return;
+      if (!saved) {
+        this.loadFallbackList();
+        return;
+      }
       this.dirHandle = saved;
       this.folderName.set(saved.name);
 
@@ -1446,9 +1724,34 @@ export class LocalDownloadEngine {
         await this.syncManifestFromFolder();
       } else {
         this.folderPermission.set('prompt');
+        this.loadFallbackList();
       }
     } catch {
-      // Ignore IndexedDB unavailability
+      this.loadFallbackList();
+    }
+  }
+
+  private async scanDirectoryRecursive(
+    dir: FsDirectoryHandle,
+    prefix: string,
+    out: Map<string, number>,
+    depth: number,
+  ): Promise<void> {
+    if (depth > 3 || typeof dir.values !== 'function') return;
+    for await (const entry of dir.values()) {
+      if (entry.kind === 'file') {
+        if (entry.name === MANIFEST_FILENAME) continue;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        try {
+          const f = await entry.getFile();
+          out.set(rel, f.size);
+        } catch {
+          out.set(rel, 0);
+        }
+      } else if (entry.kind === 'directory' && depth < 3) {
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        await this.scanDirectoryRecursive(entry, nextPrefix, out, depth + 1);
+      }
     }
   }
 
@@ -1470,23 +1773,19 @@ export class LocalDownloadEngine {
       }
 
       const existingFiles = new Map<string, number>();
-      if (typeof this.dirHandle.values === 'function') {
-        for await (const entry of this.dirHandle.values()) {
-          if (entry.kind === 'file' && entry.name !== MANIFEST_FILENAME) {
-            try {
-              const f = await entry.getFile();
-              existingFiles.set(entry.name, f.size);
-            } catch {
-              existingFiles.set(entry.name, 0);
-            }
-          }
-        }
-      }
+      await this.scanDirectoryRecursive(this.dirHandle, '', existingFiles, 0);
 
       const verified = manifestItems
-        .filter((item) => existingFiles.size === 0 || existingFiles.has(item.fileName))
+        .filter((item) => {
+          if (item.hasOfflineBlob) return true;
+          if (existingFiles.size === 0) return true;
+          const relKey = item.relativePath || item.fileName;
+          return existingFiles.has(relKey) || existingFiles.has(item.fileName);
+        })
         .map((item) => {
-          const diskSize = existingFiles.get(item.fileName) ?? item.fileSizeBytes;
+          const relKey = item.relativePath || item.fileName;
+          const diskSize =
+            existingFiles.get(relKey) ?? existingFiles.get(item.fileName) ?? item.fileSizeBytes;
           return {
             ...item,
             mediaKind: item.mediaKind ?? (item.fileName.includes('p].mp4') ? 'video' : 'audio'),
@@ -1507,38 +1806,47 @@ export class LocalDownloadEngine {
     }
   }
 
-  private async writeManifestToFolder(tracks: LocalDownloadedTrack[]): Promise<void> {
-    if (!this.dirHandle) return;
-    try {
-      const fh = await this.dirHandle.getFileHandle(MANIFEST_FILENAME, {create: true});
-      const writable = await fh.createWritable();
-      await writable.write(
-        JSON.stringify(
-          {
-            schemaVersion: '2.0',
-            updatedAt: Date.now(),
-            folderName: this.dirHandle.name,
-            tracks,
-          },
-          null,
-          2,
-        ),
-      );
-      await writable.close();
-    } catch {
-      // Non-fatal
-    }
+  private writeManifestToFolder(tracks: LocalDownloadedTrack[]): Promise<void> {
+    if (!this.dirHandle) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      if (!this.dirHandle) return;
+      try {
+        const latestTracks = this.downloadedTracks().length >= tracks.length ? this.downloadedTracks() : tracks;
+        const fh = await this.dirHandle.getFileHandle(MANIFEST_FILENAME, {create: true});
+        const writable = await fh.createWritable();
+        await writable.write(
+          JSON.stringify(
+            {
+              schemaVersion: '2.1',
+              updatedAt: Date.now(),
+              folderName: this.dirHandle.name,
+              tracks: latestTracks,
+            },
+            null,
+            2,
+          ),
+        );
+        await writable.close();
+      } catch {
+        // Non-fatal
+      }
+    };
+    this.manifestWriteQueue = this.manifestWriteQueue.then(run, run);
+    return this.manifestWriteQueue;
   }
 
-  // ─── IndexedDB Handle Persistence ──────────────────────────────────
+  // ─── IndexedDB Handle & Offline Blob Persistence ───────────────────
 
   private openIdb(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(IDB_NAME, 1);
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE_HANDLES)) {
           db.createObjectStore(IDB_STORE_HANDLES);
+        }
+        if (!db.objectStoreNames.contains(IDB_STORE_BLOBS)) {
+          db.createObjectStore(IDB_STORE_BLOBS);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -1633,16 +1941,32 @@ export class LocalDownloadEngine {
     this.objectUrlCache.clear();
   }
 
+  private stripControlChars(input: string): string {
+    let out = '';
+    for (let i = 0; i < input.length; i++) {
+      const code = input.charCodeAt(i);
+      out += code < 32 || code === 127 ? ' ' : input[i];
+    }
+    return out;
+  }
+
+  private sanitizePathSegment(raw: string, maxLen = 110): string {
+    return this.stripControlChars(raw || '')
+      .replace(/[<>:"/\\|?*]/g, ' ')
+      .replace(/\.\.+/g, '.')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, maxLen)
+      .trim();
+  }
+
   private buildCleanFileName(artist: string, title: string, ext: string): string {
     const base =
       artist && !title.toLowerCase().includes(artist.toLowerCase())
         ? `${artist} - ${title}`
         : title || 'A7 Music Track';
-    const sanitized = base
-      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 110);
+    const sanitized = this.sanitizePathSegment(base, 110);
     return `${sanitized || 'A7 Music Track'}.${ext}`;
   }
 
